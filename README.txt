@@ -1,0 +1,38 @@
+OPERATOR EVALUATION SYSTEM - ESS Customer Care
+=============================================
+
+WHAT IT DOES
+Reads the daily report (.xlsb / .xlsx), sheet "OP_RT_IT Report(2026)", and shows real numbers
+for each operator: signal alerts, RT / GPA / Solid / CESS / RSJS sends, send during alert,
+delayed send (your own minute limit + total/average delay), problem solving with customer,
+cases passed to IT, and an overall score with weights you can change.
+Filter by date-to-date and operator (or All). Results show as tables, charts, and Excel export.
+
+MAKE THE .EXE (only once)
+Option A - on any Windows PC:
+  1. Install Python 3.12 from https://www.python.org  (tick "Add python.exe to PATH")
+  2. Unzip this folder, double-click  build_exe.bat
+  3. Wait 2-5 minutes. The program is  dist\OperatorEvaluation.exe
+  4. Copy OperatorEvaluation.exe to any PC - Python is NOT needed on those PCs.
+Option B - on GitHub (no Python on your PC):
+  Upload this folder to a GitHub repository, open Actions > "Build Windows exe" > Run workflow,
+  then download "OperatorEvaluation-exe" from the run page.
+
+TEST WITHOUT BUILDING
+  pip install -r requirements.txt
+  python app.py
+
+HOW TO USE
+  1. Browse... choose the daily report file  -> Sheet is selected automatically -> Load data
+     (a 12 MB file takes about 10-30 seconds)
+  2. Choose From / To date (or This month, Last month ...), Operator, delay limit (minutes)
+  3. Show result -> look at the tabs. "Swap rows / columns" turns any table around.
+  4. Export to Excel -> full report with all tables + charts.
+  5. "How it works" tab explains every number.
+
+FILES
+  app.py             the program window
+  engine.py          reads the report and calculates every number
+  export_excel.py    Excel export
+  make_daily_log.py  creates the operator daily activity log form
+  build_exe.bat      builds the .exe on Windows
