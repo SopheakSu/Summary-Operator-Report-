@@ -32,8 +32,14 @@ def _write(ws_name, df, writer, fmt, title, index=True, note=None):
     return ws, start
 
 
-def export(path, df_all, df, date_from, date_to, operator, threshold, weights, sheet_name):
-    summ = engine.summary(df, threshold, weights)
+
+def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""):
+    """period = data with settings applied, filtered by date (all operators)."""
+    thr = s["threshold"]
+    d = period if operator == "All" else period[period["Operator"] == operator]
+    full_all = engine.summary_full(period, s)
+    full = full_all.loc[[operator]] if operator != "All" and operator in full_all.index else full_all
+    summ = engine.select_metrics(full, s)
     with pd.ExcelWriter(path, engine="xlsxwriter") as writer:
         wb = writer.book
         fmt = {
@@ -45,97 +51,88 @@ def export(path, df_all, df, date_from, date_to, operator, threshold, weights, s
             "label": wb.add_format({"bold": True}),
         }
 
-        # ---------- Info
         info = wb.add_worksheet("Info")
         writer.sheets["Info"] = info
         info.write(0, 0, "OPERATOR EVALUATION REPORT", fmt["title"])
-        rows = [("Source sheet", sheet_name),
-                ("Date from", str(date_from)), ("Date to", str(date_to)),
-                ("Operator", operator),
-                ("Delayed send = despatch later than (min)", threshold),
-                ("Weights", ", ".join(f"{k} {v}%" for k, v in weights.items())),
-                ("Records in filter", len(df)),
+        rows = [("Source sheet", sheet_name), ("Profile", profile),
+                ("Date from", str(date_from)), ("Date to", str(date_to)), ("Operator", operator),
+                ("Signal types evaluated", ", ".join(s["signals"])),
+                ("Response teams counted", ", ".join(s["teams"])),
+                ("Customer called only", "Yes" if s["require_call"] else "No"),
+                ("Send RT categories counted", ", ".join(s["send_cats"])),
+                ("Sends without despatch & arrival time", "Patrol or Other reason" if s["notime_rule"] == "patrol_or_other"
+                 else "Follow signal type"),
+                ("Delayed send = despatch later than (min)", thr),
+                ("Score weights", ", ".join(f"{k} {v}" for k, v in s["weights"].items() if v > 0)),
                 ("Created", dt.datetime.now().strftime("%Y-%m-%d %H:%M"))]
         for i, (a, b) in enumerate(rows):
             info.write(i + 2, 0, a, fmt["label"])
             info.write(i + 2, 1, b)
         info.set_column(0, 0, 42)
-        info.set_column(1, 1, 50)
+        info.set_column(1, 1, 70)
         for i, line in enumerate(engine.SCORE_HELP.splitlines()):
             info.write(len(rows) + 4 + i, 0, line)
 
         if summ.empty:
             _write("Summary", None, writer, fmt, "No data")
-            return
-        full = pd.concat([summ, engine.total_row(summ)])
-
-        # ---------- Summary + score
-        _write("Summary", full, writer, fmt, "Summary by operator (all numbers)",
-               note=f"Delayed send = RT despatch time more than {threshold} min after signal alert time")
-        score_cols = ["Working days", "Signal alerts handled", "Send during signal alert", "On-time send %",
-                      "Score: Workload", "Score: Send speed", "Score: Problem solving", "Score: Report quality",
-                      "OVERALL SCORE", "Rank"]
-        sc = summ[score_cols].sort_values("OVERALL SCORE", ascending=False)
-        ws, st = _write("Score", sc, writer, fmt, "Overall score and rank",
-                        note="Weights: " + ", ".join(f"{k} {v}%" for k, v in weights.items()))
-        ws.conditional_format(st + 1, 9, st + len(sc), 9, {"type": "data_bar", "bar_color": "#5B9BD5"})
+            return path
+        fullt = pd.concat([summ, engine.total_row(summ)])
+        fullt.index.name = "Operator"
+        _write("Summary", fullt, writer, fmt, "Summary by operator",
+               note=engine.settings_text(s))
+        sc_cols = ["Working days", "Alerts handled", "Customer called %", "Send with signal alert",
+                   "On-time send %"] + [c for c in full_all.columns if c.startswith("Score: ")] + ["OVERALL SCORE", "Rank"]
+        sc = full_all[sc_cols].sort_values("OVERALL SCORE", ascending=False)
+        ws, st = _write("Score", sc, writer, fmt, "Overall score and rank (all operators, same period)",
+                        note="Weights: " + ", ".join(f"{k} {v}" for k, v in s["weights"].items() if v > 0))
+        ws.conditional_format(st + 1, len(sc_cols) - 1, st + len(sc), len(sc_cols) - 1,
+                              {"type": "data_bar", "bar_color": "#5B9BD5"})
 
         tables = [
-            ("Signal types", engine.signal_table(df), "Signal alert type handled by operator (records)"),
-            ("RT sends by team", engine.team_table(df), "All Response Team sends by team (alert + patrol)"),
-            ("Send during alert", engine.team_table(df, True), "Response Team sent during signal alert (no patrol)"),
-            ("Send delay", engine.delay_bucket_table(df, threshold), "How fast operator sent RT after signal alert"),
-            ("Problem solving", engine.outcome_table(df), "How signal alerts were handled / closed (from Detail Problem)"),
-            ("Monthly alerts", engine.monthly_table(df, "IsSignal"), "Signal alerts handled per month"),
-            ("Monthly sends", engine.monthly_table(df, "SentDuringAlert"), "Send during signal alert per month"),
-            ("Busy hours", engine.hourly_table(df), "Signal alerts by hour of day"),
+            ("Signal types", engine.signal_table(d, s), "Alerts handled by signal type"),
+            ("Send by category", engine.category_table(d), "Send RT by category (signal alert / patrol / other reason)"),
+            ("Send by team", engine.team_table(d, s), "All counted Send RT by team"),
+            ("Signal-alert send by team", engine.team_table(d, s, "Signal alert"), "Send with signal alert by team"),
+            ("Send delay", engine.delay_bucket_table(d, thr), "How fast operator sent RT after signal alert"),
+            ("Problem solving", engine.outcome_table(d), "How alerts were handled / closed (from Detail Problem)"),
+            ("Monthly alerts", engine.monthly_table(d, "alerts"), "Alerts handled per month"),
+            ("Monthly sends", engine.monthly_table(d, "sends"), "Signal-alert sends per month"),
+            ("Busy hours", engine.hourly_table(d), "Alerts by hour of day"),
+            ("No-time sends check", engine.notime_table(d), "How each send was classified (all teams)"),
         ]
         for name, t, title in tables:
             _write(name, t, writer, fmt, title)
+        _write("Delayed send list", engine.delayed_list(d, thr), writer, fmt,
+               f"Signal-alert sends later than {thr} min after alert", index=False)
+        _write("Daily", engine.daily_table(d, s), writer, fmt, "Daily numbers by operator", index=False)
+        _write("Records", engine.records(d), writer, fmt, "Records used in this evaluation", index=False)
 
-        dl = engine.delayed_list(df, threshold)
-        _write("Delayed send list", dl, writer, fmt, f"Sends later than {threshold} min after alert", index=False)
-        _write("Daily", engine.daily_table(df), writer, fmt, "Daily numbers by operator", index=False)
-        rec = engine.records(df)
-        _write("Records", rec, writer, fmt, "Filtered records", index=False)
-
-        # ---------- Charts (native Excel charts linked to Summary sheet)
+        # ---------- charts linked to Summary sheet
         ch = wb.add_worksheet("Charts")
+        ch.write(0, 0, "Charts (based on Summary sheet)", fmt["title"])
         n = len(summ)
-        first, last = 3 + 1, 3 + n  # data rows on Summary sheet (startrow 3 + header)
-        colpos = {c: i + 1 for i, c in enumerate(full.columns)}
+        first, last = 4, 3 + n
+        colpos = {c: i + 1 for i, c in enumerate(fullt.columns)}
+        positions = iter(["A3", "M3", "A21", "M21", "A39", "M39", "A57", "M57"])
 
-        def bar(cols, title, pos, stacked=False, ytitle=""):
-            c = wb.add_chart({"type": "column", "subtype": "stacked" if stacked else None} if stacked else {"type": "column"})
-            for col in cols:
-                j = colpos[col]
-                c.add_series({"name": ["Summary", 3, j], "categories": ["Summary", first, 0, last, 0],
-                              "values": ["Summary", first, j, last, j], "data_labels": {"value": not stacked}})
+        def bar(col, title, ytitle=""):
+            if col not in colpos:
+                return
+            c = wb.add_chart({"type": "column"})
+            j = colpos[col]
+            c.add_series({"name": ["Summary", 3, j], "categories": ["Summary", first, 0, last, 0],
+                          "values": ["Summary", first, j, last, j], "data_labels": {"value": True}})
             c.set_title({"name": title})
             c.set_y_axis({"name": ytitle, "major_gridlines": {"visible": True, "line": {"color": "#E0E0E0"}}})
-            c.set_legend({"position": "bottom"} if len(cols) > 1 else {"none": True})
+            c.set_legend({"none": True})
             c.set_size({"width": 760, "height": 340})
-            ch.insert_chart(pos, c)
+            ch.insert_chart(next(positions), c)
 
-        ch.write(0, 0, "Charts (based on Summary sheet)", fmt["title"])
-        bar(["Signal alerts handled"], "Signal alerts handled", "A3", ytitle="records")
-        bar(["Send during signal alert", "Send for patrol"], "Response Team sends", "M3", stacked=True, ytitle="sends")
-        bar(["Average delay (min)"], "Average delay to send RT (min)", "A21", ytitle="minutes")
-        bar([f"Delayed sends (> {threshold} min)"], f"Delayed sends (> {threshold} min)", "M21", ytitle="sends")
-        bar(["Customer verified", "Checked by CCTV", "Passed to IT team"], "Problem solving with customer", "A39", stacked=True)
-        bar(["OVERALL SCORE"], "Overall score", "M39", ytitle="score")
-
-        # team chart from 'Send during alert'
-        tt = engine.team_table(df, True)
-        if not tt.empty:
-            ws_t = "Send during alert"
-            c = wb.add_chart({"type": "bar", "subtype": "stacked"})
-            nrow = len(tt) - 1
-            for j, col in enumerate(tt.columns[:-1]):
-                c.add_series({"name": [ws_t, 2, j + 1], "categories": [ws_t, 3, 0, 2 + nrow, 0],
-                              "values": [ws_t, 3, j + 1, 2 + nrow, j + 1]})
-            c.set_title({"name": "Send during alert by Response Team"})
-            c.set_legend({"position": "bottom"})
-            c.set_size({"width": 760, "height": 380})
-            ch.insert_chart("A57", c)
+        bar("Alerts handled", "Alerts handled", "alerts")
+        bar("Customer called %", "Customer called %", "%")
+        bar("Send with signal alert", "Send with signal alert", "sends")
+        bar("Average delay (min)", "Average delay to send RT (min)", "minutes")
+        bar("Total delay (min)", "Total delay to send RT (min)", "minutes")
+        bar(f"Delayed sends (> {thr} min)", f"Delayed sends (> {thr} min)", "sends")
+        bar("OVERALL SCORE", "Overall score", "score")
     return path

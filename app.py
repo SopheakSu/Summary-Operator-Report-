@@ -117,6 +117,167 @@ class Table(ttk.Frame):
         self._fill(pd.concat([rest, tot]).head(5000))
 
 
+BOSS = "Boss default"
+
+
+class SettingsDialog(tk.Toplevel):
+    """Choose signals, teams, send categories, metrics and score weights."""
+
+    def __init__(self, app, settings, on_ok):
+        super().__init__(app)
+        self.title("Evaluation settings")
+        self.transient(app)
+        self.geometry("800x660")
+        self.on_ok = on_ok
+        self.s = engine.fix_settings(json.loads(json.dumps(settings)))
+        bot = ttk.Frame(self)
+        bot.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=8, pady=8)
+
+        # ---------- tab 1: what to evaluate
+        t1 = ttk.Frame(nb, padding=10)
+        nb.add(t1, text="Signals & teams")
+        f = ttk.LabelFrame(t1, text=" Signal alert types to evaluate ", padding=8)
+        f.pack(fill="x")
+        self.sig_vars = {}
+        for i, sig in enumerate(engine.ALL_SIGNALS):
+            v = tk.BooleanVar(value=sig in self.s["signals"])
+            self.sig_vars[sig] = v
+            ttk.Checkbutton(f, text=sig, variable=v).grid(row=i // 4, column=i % 4, sticky="w", padx=8, pady=2)
+        ttk.Label(f, text="Patrol Customer is never counted as a signal alert (see Send RT tab).",
+                  foreground="#595959").grid(row=5, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+        f2 = ttk.LabelFrame(t1, text=" Response teams to count ", padding=8)
+        f2.pack(fill="x", pady=8)
+        self.team_vars = {}
+        for i, t in enumerate(engine.REAL_TEAMS):
+            v = tk.BooleanVar(value=t in self.s["teams"])
+            self.team_vars[t] = v
+            ttk.Checkbutton(f2, text=t, variable=v).grid(row=i // 3, column=i % 3, sticky="w", padx=8, pady=2)
+
+        f3 = ttk.LabelFrame(t1, text=" Customer call ", padding=8)
+        f3.pack(fill="x")
+        self.call_var = tk.BooleanVar(value=self.s["require_call"])
+        ttk.Checkbutton(f3, text="Count only alerts where the operator called the customer",
+                        variable=self.call_var).pack(anchor="w")
+        ttk.Label(f3, foreground="#595959", justify="left", text=(
+            "Called = 'Contact Person' is filled, OR 'Detail Problem' shows the operator talked to / tried to reach\n"
+            "someone (customer mistake, disarm late, not pick up, security checked, CCTV ...).")).pack(anchor="w", pady=(4, 0))
+
+        # ---------- tab 2: send RT rules
+        t2 = ttk.Frame(nb, padding=10)
+        nb.add(t2, text="Send RT rules")
+        f4 = ttk.LabelFrame(t2, text=" Send RT categories to count ", padding=8)
+        f4.pack(fill="x")
+        self.cat_vars = {}
+        desc = {"Signal alert": "Sent RT with signal alert (real alarm signal + despatch/arrival time)",
+                "Patrol": "Sent RT with patrol (Signal Alert = Patrol Customer)",
+                "Other reason": "Sent RT with other reason (Recover, Operation check, Other, blank, or no time)"}
+        for c in engine.SEND_CATS:
+            v = tk.BooleanVar(value=c in self.s["send_cats"])
+            self.cat_vars[c] = v
+            ttk.Checkbutton(f4, text=f"{c}  -  {desc[c]}", variable=v).pack(anchor="w", pady=2)
+
+        f5 = ttk.LabelFrame(t2, text=" RT sent but NO despatch time and NO arrival time ", padding=8)
+        f5.pack(fill="x", pady=8)
+        self.nt_var = tk.StringVar(value=self.s["notime_rule"])
+        ttk.Radiobutton(f5, variable=self.nt_var, value="patrol_or_other", text=(
+            "Count as Patrol (if signal = Patrol) or Other reason (no real signal response)   [default]")).pack(anchor="w")
+        ttk.Radiobutton(f5, variable=self.nt_var, value="by_signal", text=(
+            "Follow the signal type (Intruder/Fire... without time still = Signal alert)")).pack(anchor="w", pady=2)
+
+        f6 = ttk.LabelFrame(t2, text=" Delayed send RT ", padding=8)
+        f6.pack(fill="x")
+        ttk.Label(f6, text="Option 1 - Delayed send if despatch is later than").grid(row=0, column=0, sticky="w")
+        self.thr_var = tk.IntVar(value=self.s["threshold"])
+        ttk.Spinbox(f6, from_=0, to=120, textvariable=self.thr_var, width=5).grid(row=0, column=1, padx=4)
+        ttk.Label(f6, text="minutes after signal alert").grid(row=0, column=2, sticky="w")
+        ttk.Label(f6, text="Option 2 - Total delay and Average delay (minutes) are always calculated; "
+                           "tick them in the Metrics tab.", foreground="#595959").grid(row=1, column=0, columnspan=3,
+                                                                                      sticky="w", pady=(4, 0))
+
+        # ---------- tab 3: metrics to show
+        t3 = ttk.Frame(nb, padding=10)
+        nb.add(t3, text="Metrics to show")
+        self.met_vars = {}
+        groups = {}
+        for name, g in engine.METRICS:
+            groups.setdefault(g, []).append(name)
+        col = 0
+        row_f = ttk.Frame(t3)
+        row_f.pack(fill="both", expand=True)
+        for gi, (g, names) in enumerate(groups.items()):
+            lf = ttk.LabelFrame(row_f, text=f" {g} ", padding=6)
+            lf.grid(row=gi // 3, column=gi % 3, sticky="nsew", padx=4, pady=4)
+            for n in names:
+                v = tk.BooleanVar(value=n in self.s["metrics"])
+                self.met_vars[n] = v
+                ttk.Checkbutton(lf, text=n, variable=v).pack(anchor="w")
+        bb = ttk.Frame(t3)
+        bb.pack(fill="x")
+        ttk.Button(bb, text="Tick all", command=lambda: [v.set(True) for v in self.met_vars.values()]).pack(side="left")
+        ttk.Button(bb, text="Untick all", command=lambda: [v.set(False) for v in self.met_vars.values()]).pack(side="left", padx=4)
+
+        # ---------- tab 4: score
+        t4 = ttk.Frame(nb, padding=10)
+        nb.add(t4, text="Score weights")
+        self.w_vars = {}
+        for i, k in enumerate(engine.SCORE_PARTS):
+            ttk.Label(t4, text=k).grid(row=i, column=0, sticky="w", pady=3)
+            self.w_vars[k] = tk.IntVar(value=self.s["weights"].get(k, 0))
+            ttk.Spinbox(t4, from_=0, to=100, textvariable=self.w_vars[k], width=6).grid(row=i, column=1, padx=8)
+        ttk.Label(t4, text="0 = not used in the score. Total does not need to be 100.",
+                  foreground="#595959").grid(row=10, column=0, columnspan=3, sticky="w", pady=8)
+        txt = tk.Text(t4, height=12, wrap="word", font=("Consolas", 9), bg="#FBFBFB")
+        txt.grid(row=11, column=0, columnspan=3, sticky="nsew")
+        txt.insert("1.0", engine.SCORE_HELP)
+        txt.configure(state="disabled")
+        t4.columnconfigure(2, weight=1)
+
+        ttk.Button(bot, text="Reset to Boss default", command=self.reset).pack(side="left")
+        ttk.Button(bot, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bot, text="OK - use these settings", style="Big.TButton", command=self.ok).pack(side="right", padx=6)
+        self.grab_set()
+
+    def reset(self):
+        d = engine.default_settings()
+        for k, v in self.sig_vars.items():
+            v.set(k in d["signals"])
+        for k, v in self.team_vars.items():
+            v.set(k in d["teams"])
+        for k, v in self.cat_vars.items():
+            v.set(k in d["send_cats"])
+        for k, v in self.met_vars.items():
+            v.set(k in d["metrics"])
+        for k, v in self.w_vars.items():
+            v.set(d["weights"].get(k, 0))
+        self.call_var.set(d["require_call"])
+        self.nt_var.set(d["notime_rule"])
+        self.thr_var.set(d["threshold"])
+
+    def ok(self):
+        s = {
+            "signals": [k for k, v in self.sig_vars.items() if v.get()],
+            "teams": [k for k, v in self.team_vars.items() if v.get()],
+            "require_call": self.call_var.get(),
+            "send_cats": [k for k, v in self.cat_vars.items() if v.get()],
+            "notime_rule": self.nt_var.get(),
+            "metrics": [k for k, v in self.met_vars.items() if v.get()],
+        }
+        try:
+            s["threshold"] = max(0, int(self.thr_var.get()))
+            s["weights"] = {k: max(0, int(v.get())) for k, v in self.w_vars.items()}
+        except Exception:
+            messagebox.showwarning("Settings", "Please type whole numbers.", parent=self)
+            return
+        if not s["signals"] or not s["teams"] or not s["send_cats"]:
+            messagebox.showwarning("Settings", "Choose at least one signal, one team and one send category.", parent=self)
+            return
+        self.destroy()
+        self.on_ok(s)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -137,25 +298,98 @@ class App(tk.Tk):
         style.configure("Big.TButton", font=("Segoe UI", 10, "bold"))
 
         self.cfg = load_cfg()
-        self.df_all = None
+        self.cfg.setdefault("profiles", {})
+        self.profile = self.cfg.get("active_profile", BOSS)
+        if self.profile != BOSS and self.profile not in self.cfg["profiles"]:
+            self.profile = BOSS
+        self.settings = self._profile_settings(self.profile)
+        self.df_all = None      # clean data, no settings
+        self.df_set = None      # data with settings applied
         self.df = None
         self.sheet_used = ""
-        self.weights = dict(self.cfg.get("weights", engine.DEFAULT_WEIGHTS))
         self._build()
         if self.cfg.get("last_file") and os.path.exists(self.cfg["last_file"]):
             self.file_var.set(self.cfg["last_file"])
             self.refresh_sheets()
+
+    # ------------------------------------------------------------------ profiles
+    def _profile_settings(self, name):
+        if name == BOSS:
+            return engine.default_settings()
+        return engine.fix_settings(json.loads(json.dumps(self.cfg["profiles"][name])))
+
+    def _profile_names(self):
+        return [BOSS] + sorted(self.cfg["profiles"])
+
+    def choose_profile(self, _=None):
+        self.profile = self.prof_var.get()
+        self.settings = self._profile_settings(self.profile)
+        self.cfg["active_profile"] = self.profile
+        save_cfg(self.cfg)
+        self.settings_changed()
+
+    def save_profile(self):
+        win = tk.Toplevel(self)
+        win.title("Save settings as profile")
+        win.transient(self)
+        ttk.Label(win, text="Profile name:").pack(padx=10, pady=(10, 2), anchor="w")
+        v = tk.StringVar(value="" if self.profile == BOSS else self.profile)
+        e = ttk.Entry(win, textvariable=v, width=34)
+        e.pack(padx=10)
+        e.focus_set()
+
+        def ok():
+            n = v.get().strip()
+            if not n or n == BOSS:
+                messagebox.showwarning("Profile", f"Choose a name (not '{BOSS}').", parent=win)
+                return
+            self.cfg["profiles"][n] = self.settings
+            self.profile = n
+            self.cfg["active_profile"] = n
+            save_cfg(self.cfg)
+            self.prof_cb["values"] = self._profile_names()
+            self.prof_var.set(n)
+            win.destroy()
+        ttk.Button(win, text="Save", command=ok).pack(pady=10)
+
+    def delete_profile(self):
+        if self.profile == BOSS:
+            messagebox.showinfo("Profile", f"'{BOSS}' cannot be deleted.")
+            return
+        if messagebox.askyesno("Profile", f"Delete profile '{self.profile}'?"):
+            self.cfg["profiles"].pop(self.profile, None)
+            self.prof_cb["values"] = self._profile_names()
+            self.prof_var.set(BOSS)
+            self.choose_profile()
+
+    def open_settings(self):
+        def done(s):
+            self.settings = s
+            if self.profile != BOSS:
+                self.cfg["profiles"][self.profile] = s     # update the custom profile
+                save_cfg(self.cfg)
+            elif s != engine.default_settings():
+                self.prof_var.set("(changed - not saved)")
+            self.settings_changed()
+        SettingsDialog(self, self.settings, done)
+
+    def settings_changed(self):
+        self.thr_var.set(self.settings["threshold"])
+        self.set_lbl.config(text=engine.settings_text(self.settings))
+        if self.df_all is not None:
+            self.df_set = engine.apply_settings(self.df_all, self.settings)
+            self.apply()
 
     # ------------------------------------------------------------------ UI
     def _build(self):
         top = ttk.LabelFrame(self, text=" 1. Daily report file ")
         top.pack(fill="x", padx=8, pady=(8, 4))
         self.file_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.file_var, width=90).grid(row=0, column=0, padx=5, pady=5, sticky="ew")
+        ttk.Entry(top, textvariable=self.file_var, width=80).grid(row=0, column=0, padx=5, pady=5, sticky="ew")
         ttk.Button(top, text="Browse...", command=self.browse).grid(row=0, column=1, padx=3)
         ttk.Label(top, text="Sheet:").grid(row=0, column=2, padx=(10, 2))
         self.sheet_var = tk.StringVar()
-        self.sheet_cb = ttk.Combobox(top, textvariable=self.sheet_var, width=30, state="readonly")
+        self.sheet_cb = ttk.Combobox(top, textvariable=self.sheet_var, width=28, state="readonly")
         self.sheet_cb.grid(row=0, column=3, padx=3)
         ttk.Button(top, text="Load data", style="Big.TButton", command=self.load).grid(row=0, column=4, padx=6)
         self.status = ttk.Label(top, text="Select the daily report file (.xlsb / .xlsx) and press Load data.",
@@ -163,7 +397,24 @@ class App(tk.Tk):
         self.status.grid(row=1, column=0, columnspan=5, sticky="w", padx=5, pady=(0, 4))
         top.columnconfigure(0, weight=1)
 
-        flt = ttk.LabelFrame(self, text=" 2. Filter ")
+        # ---------- settings / profile bar
+        sb = ttk.LabelFrame(self, text=" 2. Evaluation settings ")
+        sb.pack(fill="x", padx=8, pady=4)
+        ttk.Label(sb, text="Profile:").grid(row=0, column=0, padx=(6, 2), pady=5)
+        self.prof_var = tk.StringVar(value=self.profile)
+        self.prof_cb = ttk.Combobox(sb, textvariable=self.prof_var, values=self._profile_names(),
+                                    width=24, state="readonly")
+        self.prof_cb.grid(row=0, column=1)
+        self.prof_cb.bind("<<ComboboxSelected>>", self.choose_profile)
+        ttk.Button(sb, text="Settings...", style="Big.TButton", command=self.open_settings).grid(row=0, column=2, padx=6)
+        ttk.Button(sb, text="Save as profile...", command=self.save_profile).grid(row=0, column=3, padx=2)
+        ttk.Button(sb, text="Delete profile", command=self.delete_profile).grid(row=0, column=4, padx=2)
+        self.set_lbl = ttk.Label(sb, text=engine.settings_text(self.settings), foreground="#1F3864",
+                                 wraplength=1200, justify="left")
+        self.set_lbl.grid(row=1, column=0, columnspan=8, sticky="w", padx=6, pady=(0, 5))
+
+        # ---------- filter bar
+        flt = ttk.LabelFrame(self, text=" 3. Filter ")
         flt.pack(fill="x", padx=8, pady=4)
         ttk.Label(flt, text="From:").grid(row=0, column=0, padx=(6, 2), pady=6)
         ttk.Label(flt, text="To:").grid(row=0, column=2, padx=(10, 2))
@@ -189,9 +440,10 @@ class App(tk.Tk):
         self.op_cb.pack(side="left", padx=(2, 20))
         self.op_cb.bind("<<ComboboxSelected>>", lambda e: self.apply())
         ttk.Label(r1, text="Delayed send if later than").pack(side="left")
-        self.thr_var = tk.IntVar(value=int(self.cfg.get("threshold", 5)))
-        ttk.Spinbox(r1, from_=0, to=120, textvariable=self.thr_var, width=5).pack(side="left", padx=2)
-        ttk.Label(r1, text="min  (Despatch time - Signal alert time)").pack(side="left", padx=(0, 20))
+        self.thr_var = tk.IntVar(value=self.settings["threshold"])
+        ttk.Spinbox(r1, from_=0, to=120, textvariable=self.thr_var, width=5,
+                    command=self._thr_changed).pack(side="left", padx=2)
+        ttk.Label(r1, text="min").pack(side="left", padx=(0, 20))
         self.swap_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(r1, text="Swap rows / columns", variable=self.swap_var,
                         command=self.apply).pack(side="left")
@@ -199,16 +451,16 @@ class App(tk.Tk):
         bf = ttk.Frame(flt)
         bf.grid(row=0, column=6, rowspan=2, padx=10, sticky="e")
         ttk.Button(bf, text="Show result", style="Big.TButton", command=self.apply).pack(fill="x", pady=1)
-        ttk.Button(bf, text="Score weights...", command=self.edit_weights).pack(fill="x", pady=1)
         ttk.Button(bf, text="Export to Excel", command=self.export).pack(fill="x", pady=1)
         flt.columnconfigure(5, weight=1)
 
-        # ---------------- KPI cards
+        # ---------- KPI cards
         self.kpi = ttk.Frame(self)
         self.kpi.pack(fill="x", padx=8, pady=2)
         self.kpi_labels = {}
-        for i, name in enumerate(["Signal alerts", "Total RT sends", "Send during alert", "Average delay (min)",
-                                  "Delayed sends", "Arrive > 25 min", "Passed to IT", "Overall score"]):
+        for i, name in enumerate(["Alerts handled", "Customer called %", "Send with signal alert",
+                                  "RT sends counted", "Average delay (min)", "Total delay (min)",
+                                  "Delayed sends", "Overall score"]):
             f = tk.Frame(self.kpi, bg="#F2F5FA", bd=0, highlightthickness=1, highlightbackground="#D0D7E2")
             f.grid(row=0, column=i, padx=3, sticky="ew")
             self.kpi.columnconfigure(i, weight=1)
@@ -217,13 +469,13 @@ class App(tk.Tk):
             lab.pack(anchor="w", padx=6, pady=(0, 3))
             self.kpi_labels[name] = lab
 
-        # ---------------- tabs
+        # ---------- tabs
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=8, pady=(4, 8))
         self.tabs = {}
-        for name in ["Summary", "Score", "Signal types", "RT sends by team", "Send during alert",
-                     "Send delay", "Delayed send list", "Problem solving", "Monthly", "Busy hours",
-                     "Daily", "Records"]:
+        for name in ["Summary", "Score", "Signal types", "Send RT by category", "Send RT by team",
+                     "Signal-alert send by team", "Send delay", "Delayed send list", "Problem solving",
+                     "Monthly", "Busy hours", "Daily", "Records", "No-time sends check"]:
             t = Table(self.nb)
             self.nb.add(t, text=name)
             self.tabs[name] = t
@@ -237,6 +489,13 @@ class App(tk.Tk):
         txt.insert("1.0", HELP_TEXT + "\n\n" + engine.SCORE_HELP)
         txt.configure(state="disabled")
         self.quick("year")
+
+    def _thr_changed(self):
+        try:
+            self.settings["threshold"] = max(0, int(self.thr_var.get()))
+        except Exception:
+            return
+        self.set_lbl.config(text=engine.settings_text(self.settings))
 
     def _build_chart_tab(self):
         bar = ttk.Frame(self.chart_tab)
@@ -252,7 +511,7 @@ class App(tk.Tk):
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         NavigationToolbar2Tk(self.canvas, self.chart_tab).update()
 
-    # ------------------------------------------------------------------ actions
+    # ------------------------------------------------------------------ file
     def browse(self):
         p = filedialog.askopenfilename(title="Select daily report",
                                        filetypes=[("Excel files", "*.xlsb *.xlsx *.xlsm"), ("All files", "*.*")])
@@ -308,8 +567,10 @@ class App(tk.Tk):
         self.status.config(text=f"Loaded {len(df):,} records from '{sheet}'  |  {dmin} to {dmax}  |  {len(ops)} operators")
         self.cfg["last_file"] = path
         save_cfg(self.cfg)
+        self.df_set = engine.apply_settings(df, self.settings)
         self.apply()
 
+    # ------------------------------------------------------------------ dates
     def _get_date(self, w):
         try:
             if DateEntry and isinstance(w, DateEntry):
@@ -352,26 +613,24 @@ class App(tk.Tk):
             return None
         if a > b:
             a, b = b, a
-        try:
-            thr = max(0, int(self.thr_var.get()))
-        except Exception:
-            thr = 5
-        return a, b, self.op_var.get() or "All", thr
+        return a, b, self.op_var.get() or "All"
 
+    # ------------------------------------------------------------------ results
     def apply(self):
-        if self.df_all is None:
+        if self.df_set is None:
             return
         cur = self.current()
         if not cur:
             return
-        a, b, op, thr = cur
-        self.cfg["threshold"] = thr
-        save_cfg(self.cfg)
-        # score is always compared against all operators in the same period
-        period = engine.filter_df(self.df_all, a, b, "All")
+        self._thr_changed()
+        a, b, op = cur
+        s = self.settings
+        thr = s["threshold"]
+        period = engine.filter_df(self.df_set, a, b, "All")
         self.df = engine.filter_df(period, None, None, op)
-        summ_all = engine.summary(period, thr, self.weights)
-        summ = summ_all.loc[[op]] if op != "All" and op in summ_all.index else summ_all
+        full_all = engine.summary_full(period, s)      # score compared to all operators in same period
+        full = full_all.loc[[op]] if op != "All" and op in full_all.index else full_all
+        summ = engine.select_metrics(full, s)
         sw = self.swap_var.get()
 
         def put(name, t, index=True):
@@ -380,63 +639,62 @@ class App(tk.Tk):
                 t.index.name = "Item"
             self.tabs[name].show(t, index=index)
 
-        full = pd.concat([summ, engine.total_row(summ)]) if not summ.empty else summ
-        # default view: Summary shown with metrics as rows when one operator chosen
-        if op != "All" and not sw and not full.empty:
+        if op != "All" and not sw and not summ.empty:
             t = summ.T
             t.index.name = "Item"
             self.tabs["Summary"].show(t)
         else:
-            put("Summary", full)
-        sc_cols = ["Working days", "Signal alerts handled", "Send during signal alert", "On-time send %",
-                   "Score: Workload", "Score: Send speed", "Score: Problem solving", "Score: Report quality",
-                   "OVERALL SCORE", "Rank"]
-        put("Score", summ_all[sc_cols].sort_values("OVERALL SCORE", ascending=False) if not summ_all.empty else None)
+            put("Summary", pd.concat([summ, engine.total_row(summ)]) if not summ.empty else summ)
+        if not full_all.empty:
+            sc_cols = ["Working days", "Alerts handled", "Customer called %", "Send with signal alert",
+                       "On-time send %"] + [c for c in full_all.columns if c.startswith("Score: ")] + ["OVERALL SCORE", "Rank"]
+            put("Score", full_all[sc_cols].sort_values("OVERALL SCORE", ascending=False))
+        else:
+            put("Score", None)
         d = self.df
-        put("Signal types", engine.signal_table(d))
-        put("RT sends by team", engine.team_table(d))
-        put("Send during alert", engine.team_table(d, True))
+        put("Signal types", engine.signal_table(d, s))
+        put("Send RT by category", engine.category_table(d))
+        put("Send RT by team", engine.team_table(d, s))
+        put("Signal-alert send by team", engine.team_table(d, s, "Signal alert"))
         put("Send delay", engine.delay_bucket_table(d, thr))
         self.tabs["Delayed send list"].show(engine.delayed_list(d, thr), index=False)
         put("Problem solving", engine.outcome_table(d))
-        mt = engine.monthly_table(d, "IsSignal")
-        put("Monthly", mt)
+        put("Monthly", engine.monthly_table(d, "alerts"))
         put("Busy hours", engine.hourly_table(d))
-        self.tabs["Daily"].show(engine.daily_table(d), index=False)
+        self.tabs["Daily"].show(engine.daily_table(d, s), index=False)
         self.tabs["Records"].show(engine.records(d), index=False)
+        self.tabs["No-time sends check"].show(engine.notime_table(d))
         self.nb.tab(self.tabs["Delayed send list"], text=f"Delayed send list (> {thr} min)")
 
-        # KPI cards
         k = self.kpi_labels
-        if summ.empty:
+        if full.empty:
             for l in k.values():
                 l.config(text="-")
         else:
-            delayed_col = [c for c in summ.columns if c.startswith("Delayed sends")][0]
-            dsum = d.loc[d["SentDuringAlert"], "SendDelay"]
-            k["Signal alerts"].config(text=f"{int(summ['Signal alerts handled'].sum()):,}")
-            k["Total RT sends"].config(text=f"{int(summ['Total RT sends'].sum()):,}")
-            k["Send during alert"].config(text=f"{int(summ['Send during signal alert'].sum()):,}")
+            dsum = d.loc[d["CountedSA"], "SendDelay"]
+            sig_all = d[d["SignalType"].isin(s["signals"]) & ~d["IsPatrol"]]
+            k["Alerts handled"].config(text=f"{int(full['Alerts handled'].sum()):,}")
+            k["Customer called %"].config(text=f"{sig_all['Called'].mean() * 100:.1f}%" if len(sig_all) else "-")
+            k["Send with signal alert"].config(text=f"{int(full['Send with signal alert'].sum()):,}")
+            k["RT sends counted"].config(text=f"{int(full['RT sends counted'].sum()):,}")
             k["Average delay (min)"].config(text=f"{dsum.mean():.2f}" if dsum.notna().any() else "-")
-            k["Delayed sends"].config(text=f"{int(summ[delayed_col].sum()):,}")
-            k["Arrive > 25 min"].config(text=f"{int(summ['Arrive > 25 min'].sum()):,}")
-            k["Passed to IT"].config(text=f"{int(summ['Passed to IT team'].sum()):,}")
-            k["Overall score"].config(text=f"{summ['OVERALL SCORE'].iloc[0]:.1f}  (#{summ['Rank'].iloc[0]})"
-                                      if op != "All" else f"avg {summ['OVERALL SCORE'].mean():.1f}")
-        self.summ, self.summ_all = summ, summ_all
+            k["Total delay (min)"].config(text=f"{dsum.sum():,.0f}" if dsum.notna().any() else "-")
+            k["Delayed sends"].config(text=f"{int((dsum > thr).sum()):,}  (> {thr} min)")
+            k["Overall score"].config(text=f"{full['OVERALL SCORE'].iloc[0]:.1f}  (#{full['Rank'].iloc[0]})"
+                                      if op != "All" else f"avg {full['OVERALL SCORE'].mean():.1f}")
+        self.full, self.full_all = full, full_all
         self.draw_chart()
 
     # ------------------------------------------------------------------ charts
     def draw_chart(self):
         self.fig.clear()
-        if self.df is None or self.df.empty:
+        if self.df is None or self.df.empty or self.full.empty:
             self.canvas.draw()
             return
         ax = self.fig.add_subplot(111)
         name = self.chart_var.get()
-        s = self.summ_all if name in ("Overall score (all operators)",) else self.summ
-        d = self.df
-        thr = self.current()[3]
+        s, d, f = self.settings, self.df, self.full
+        thr = s["threshold"]
 
         def barh(series, title, xlabel, color=COLORS[0], fmt="{:,.0f}"):
             series = series.sort_values()
@@ -447,6 +705,9 @@ class App(tk.Tk):
             ax.set_xlabel(xlabel)
 
         def stacked(t, title, xlabel):
+            if t is None or t.empty:
+                ax.text(0.5, 0.5, "No data", ha="center")
+                return
             t = t.drop(index="TOTAL", errors="ignore").drop(columns="TOTAL", errors="ignore")
             t = t.loc[t.sum(axis=1).sort_values().index]
             left = None
@@ -459,42 +720,41 @@ class App(tk.Tk):
 
         try:
             if name == CHARTS[0]:
-                barh(s["Signal alerts handled"], "Signal alerts handled", "records")
+                barh(f["Alerts handled"], "Alerts handled (selected signals)", "alerts")
             elif name == CHARTS[1]:
-                stacked(engine.signal_table(d).drop(columns=["Patrol Customer"], errors="ignore"),
-                        "Signal alerts by type", "records")
+                stacked(engine.signal_table(d, s), "Alerts by signal type", "alerts")
             elif name == CHARTS[2]:
-                stacked(engine.team_table(d), "All Response Team sends by team", "sends")
+                barh(f["Customer called %"], "Customer called %", "%", COLORS[2], "{:.1f}%")
             elif name == CHARTS[3]:
-                stacked(engine.team_table(d, True), "Send during signal alert by team", "sends")
+                stacked(engine.category_table(d), "Send RT by category", "sends")
             elif name == CHARTS[4]:
-                barh(s["Average delay (min)"], "Average delay to send RT after alert", "minutes", COLORS[1], "{:.2f}")
+                stacked(engine.team_table(d, s, "Signal alert"), "Send with signal alert by team", "sends")
             elif name == CHARTS[5]:
-                col = [c for c in s.columns if c.startswith("Delayed sends")][0]
-                barh(s[col], f"Delayed sends (later than {thr} min)", "sends", COLORS[3])
+                barh(f["Average delay (min)"], "Average delay to send RT after alert", "minutes", COLORS[1], "{:.2f}")
             elif name == CHARTS[6]:
-                stacked(engine.delay_bucket_table(d, thr), "Send delay distribution", "sends")
+                barh(f["Total delay (min)"], "Total delay to send RT (sum of minutes)", "minutes", COLORS[1])
             elif name == CHARTS[7]:
-                t = s[["Customer verified", "Checked by CCTV", "Passed to IT team"]]
-                stacked(t, "Problem solving with customer", "cases")
+                barh(f["Delayed sends"], f"Delayed sends (later than {thr} min)", "sends", COLORS[3])
             elif name == CHARTS[8]:
-                t = engine.monthly_table(d, "IsSignal").drop(index="TOTAL", errors="ignore").drop(columns="TOTAL", errors="ignore")
-                for i, (op, row) in enumerate(t.iterrows()):
-                    ax.plot(row.index, row.values, marker="o", label=op, color=COLORS[i % len(COLORS)],
+                stacked(engine.delay_bucket_table(d, thr), "Send delay distribution", "sends")
+            elif name == CHARTS[9]:
+                t = engine.monthly_table(d, "alerts").drop(index="TOTAL", errors="ignore").drop(columns="TOTAL", errors="ignore")
+                for i, (o, row) in enumerate(t.iterrows()):
+                    ax.plot(row.index, row.values, marker="o", label=o, color=COLORS[i % len(COLORS)],
                             linestyle="-" if i < len(COLORS) else "--")
                 ax.legend(fontsize=7, ncol=2)
-                ax.set_title("Signal alerts per month", loc="left", fontsize=12, fontweight="bold")
-            elif name == CHARTS[9]:
+                ax.set_title("Alerts handled per month", loc="left", fontsize=12, fontweight="bold")
+            elif name == CHARTS[10]:
                 t = engine.hourly_table(d)
                 tot = t.loc["TOTAL"].drop("TOTAL")
                 ax.bar(tot.index, tot.values, color=COLORS[0])
-                ax.set_title("Busy hours - signal alerts by hour of day", loc="left", fontsize=12, fontweight="bold")
+                ax.set_title("Busy hours - alerts by hour of day", loc="left", fontsize=12, fontweight="bold")
                 ax.tick_params(axis="x", labelsize=7)
-            elif name == CHARTS[10]:
-                barh(self.summ_all["OVERALL SCORE"], "Overall score (all operators, same period)", "score", COLORS[2], "{:.1f}")
             elif name == CHARTS[11]:
-                t = s[["Score: Workload", "Score: Send speed", "Score: Problem solving", "Score: Report quality"]]
-                t.plot(kind="barh", ax=ax, color=COLORS[:4], width=0.8)
+                barh(self.full_all["OVERALL SCORE"], "Overall score (all operators, same period)", "score", COLORS[2], "{:.1f}")
+            elif name == CHARTS[12]:
+                cols = [c for c in f.columns if c.startswith("Score: ")]
+                f[cols].plot(kind="barh", ax=ax, color=COLORS[:len(cols)], width=0.8)
                 ax.set_title("Score parts (0-100)", loc="left", fontsize=12, fontweight="bold")
                 ax.legend(fontsize=8)
             ax.spines[["top", "right"]].set_visible(False)
@@ -510,53 +770,27 @@ class App(tk.Tk):
         if p:
             self.fig.savefig(p, dpi=150)
 
-    # ------------------------------------------------------------------ weights / export
-    def edit_weights(self):
-        win = tk.Toplevel(self)
-        win.title("Score weights (%)")
-        win.transient(self)
-        vars_ = {}
-        for i, (k, v) in enumerate(self.weights.items()):
-            ttk.Label(win, text=k).grid(row=i, column=0, padx=10, pady=4, sticky="w")
-            vars_[k] = tk.IntVar(value=v)
-            ttk.Spinbox(win, from_=0, to=100, textvariable=vars_[k], width=6).grid(row=i, column=1, padx=10)
-        ttk.Label(win, text="Total does not need to be 100 - it is scaled automatically.",
-                  foreground="#595959").grid(row=10, column=0, columnspan=2, padx=10)
-
-        def ok():
-            try:
-                self.weights = {k: int(v.get()) for k, v in vars_.items()}
-            except Exception:
-                return
-            self.cfg["weights"] = self.weights
-            save_cfg(self.cfg)
-            win.destroy()
-            self.apply()
-
-        def reset():
-            for k, v in engine.DEFAULT_WEIGHTS.items():
-                vars_[k].set(v)
-        ttk.Button(win, text="Reset", command=reset).grid(row=11, column=0, pady=8)
-        ttk.Button(win, text="OK", command=ok).grid(row=11, column=1, pady=8)
-
+    # ------------------------------------------------------------------ export
     def export(self):
-        if self.df_all is None:
+        if self.df_set is None:
             messagebox.showwarning("Export", "Load data first.")
             return
-        a, b, op, thr = self.current()
+        cur = self.current()
+        if not cur:
+            return
+        self._thr_changed()
+        a, b, op = cur
         name = f"Operator_Evaluation_{a}_to_{b}_{op.replace('.', '').replace(' ', '')}.xlsx"
         p = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile=name,
                                          filetypes=[("Excel", "*.xlsx")])
         if not p:
             return
         try:
-            period = engine.filter_df(self.df_all, a, b, "All")
-            d = engine.filter_df(period, None, None, op)
-            # export: summary always for chosen operator(s); score compared within period
-            export_excel.export(p, self.df_all, d if op != "All" else period, a, b, op, thr, self.weights,
-                                self.sheet_used)
+            period = engine.filter_df(self.df_set, a, b, "All")
+            export_excel.export(p, period, a, b, op, self.settings, self.sheet_used, self.prof_var.get())
             if messagebox.askyesno("Export", f"Saved:\n{p}\n\nOpen the file now?"):
-                os.startfile(p) if sys.platform == "win32" else None
+                if sys.platform == "win32":
+                    os.startfile(p)
         except PermissionError:
             messagebox.showerror("Export", "Cannot save - the file is open in Excel. Close it and try again.")
         except Exception as e:
@@ -564,15 +798,16 @@ class App(tk.Tk):
 
 
 CHARTS = [
-    "Signal alerts handled",
-    "Signal alerts by type",
-    "All RT sends by team (RT / GPA / Solid / CESS / RSJS)",
-    "Send during signal alert by team",
+    "Alerts handled",
+    "Alerts by signal type",
+    "Customer called %",
+    "Send RT by category (signal alert / patrol / other)",
+    "Send with signal alert by team (RT / GPA / RSJS / Solid)",
     "Average delay to send RT (min)",
+    "Total delay to send RT (min)",
     "Delayed sends (over limit)",
     "Send delay distribution",
-    "Problem solving with customer",
-    "Monthly trend - signal alerts",
+    "Monthly trend - alerts handled",
     "Busy hours (hour of day)",
     "Overall score (all operators)",
     "Score parts",
@@ -580,36 +815,40 @@ CHARTS = [
 
 HELP_TEXT = """WHAT EACH NUMBER MEANS  (data from sheet OP_RT_IT Report)
 
-Operator               = column 'Requester Name'
-Signal alerts handled  = records with Signal Alert (Intruder, Fire, Power Down, Emergency, Gas, IP Line Break,
-                         Recover, Other ...). 'Patrol Customer' is NOT counted as a signal alert.
-Total alert count      = sum of column 'Total Alert' (how many times the alarm came in)
-Patrol records         = records with Signal Alert = Patrol Customer
-Total RT sends         = sum of 'Number of Sent' where a Respond_Team is filled
-                         (ESS_RT, ESS-GPA Siem Reap, Solid Security SHV, CESS, RSJS)
-Send during signal alert = Response Team sent for a signal alert (not patrol)
-2nd send               = Number of Sent is 2 or more for the same case (more than 5 is treated as 5 = typing mistake)
-Send rate on alerts %  = Send during signal alert / Signal alerts handled
+BOSS DEFAULT PROFILE
+  Signals: Intruder, Fire, Emergency, IP Line Break  |  Teams: ESS_RT, GPA, RSJS, Solid
+  Only alerts where customer was called  |  Send RT counted: Signal alert only  |  Delayed send > 5 min
+  Change anything with the Settings... button, then 'Save as profile...' to keep it.
 
-SEND DELAY  (column 'Time (Delayed send RT)' is empty in the report, so the program calculates it)
-Delay (min)            = '1st send RT Despatch Time' - 'Time Signal Alert'
-Average delay          = average of all delays (option 2: just total and average)
-Total delay            = sum of all delay minutes
-Delayed sends          = number of sends where delay is MORE than the limit you choose (option 1)
-Sends with despatch time = sends that have both times filled (only these can be measured)
-Avg time alert->arrive = column 'TIME TO ACTION FROM ALERT'
-Arrive > 25 min        = TIME TO ACTION FROM ALERT more than 25 min; '> 25 min with reason' = Reason >25min filled
+Operator                 = column 'Requester Name'
+Alerts handled           = records of the selected signal types (and customer called, if that option is on)
+Alerts received          = all records of the selected signal types (called or not)
+Customer called          = 
+                           'Contact Person' filled, OR 'Detail Problem' shows the operator reached someone
+Customer called %        = called alerts / alerts received
 
-PROBLEM SOLVING WITH CUSTOMER  (from column 'Detail Problem')
-Solved without RT      = signal alert closed without sending Response Team
-Customer verified      = Detail says customer mistake / disarm late / opened door / armed system ...
-Checked by CCTV        = Detail mentions CCTV / camera
-Passed to IT team      = 'Pass To' = IT Team ;  IT case done = IT Status = Done
-Detail filled %        = signal alerts where Detail Problem is written
+SEND RT - every send gets ONE category
+  1. Signal alert  = real alarm signal (Intruder, Fire, Emergency, IP Line Break, Power Down, Gas)
+                     WITH despatch time or arrival time
+  2. Patrol        = Signal Alert = Patrol Customer
+  3. Other reason  = Recover, Operation check, Other, blank signal, or a send with NO despatch
+                     and NO arrival time (setting can change this to follow the signal type)
+  Only the categories and teams ticked in Settings are counted. The 'No-time sends check' tab shows
+  how each signal type was classified.
+RT sends counted         = sum of 'Number of Sent' for counted sends (more than 5 = typing mistake, counted as 5)
+Send with signal alert   = Response Team sent for a selected signal alert
+Send rate on alerts %    = signal-alert sends / alerts handled
 
-DATA QUALITY
-Wrong time entries     = Time Signal Alert typed in a wrong format (e.g. 1430 or a name typed in the time column)
-Delays more than 4 hours are treated as typing mistakes and not counted.
+DELAYED SEND RT  ('Time (Delayed send RT)' column is empty, so the program calculates it)
+  Delay (min)            = '1st send RT Despatch Time' - 'Time Signal Alert'
+  Option 1: Delayed sends = sends where delay is MORE than the limit you choose
+  Option 2: Total delay (sum of minutes) and Average delay
+  Sends with despatch time = signal-alert sends that have both times (only these can be measured)
+  Delays more than 4 hours are treated as typing mistakes and not counted.
+
+OTHER METRICS (tick them in Settings > Metrics to show)
+  Arrive > 25 min, Solved without RT, Customer verified, Checked by CCTV, Passed to IT team,
+  Detail filled %, Wrong time entries ...
 Operator names are cleaned (e.g. 'Mr.Ratik' = 'Mr. Ratik')."""
 
 

@@ -291,8 +291,12 @@ def _num(v):
         return np.nan
 
 
+CALL_PATTERN = (r"customer|\bhe\b|\bshe\b|owner|staff|security|guard|pick|answer|call|phone|no one|nobody|"
+                r"disarm|mistake|open the door|arm system|release|cctv|camera|worker|cleaner|contact")
+
+
 def load_report(path, sheet=None, progress=None):
-    """Read file and return a clean DataFrame, one row per record."""
+    """Read file and return a clean DataFrame, one row per record (no settings applied yet)."""
     if sheet is None:
         sheet = guess_sheet(list_sheets(path))
     rows = _read_rows(path, sheet, progress=progress)
@@ -315,13 +319,11 @@ def load_report(path, sheet=None, progress=None):
     df["Sent"] = df["Team"].notna()
     df["NumSent"] = np.where(df["Sent"], ns.fillna(1).clip(1, 5), 0)
     df["IsPatrol"] = df["SignalType"].eq("Patrol Customer")
-    df["IsSignal"] = ~df["IsPatrol"] & df["SignalType"].ne("(blank)")
-    df["SentDuringAlert"] = df["Sent"] & ~df["IsPatrol"]
-    df["SentPatrol"] = df["Sent"] & df["IsPatrol"]
 
     df["AlertMin"] = df["AlertTime"].map(parse_time)
     df["DespatchMin"] = df["DespatchTime"].map(parse_time)
     df["ArrivalMin"] = df["ArrivalTime"].map(parse_time)
+    df["HasSendTime"] = df["DespatchMin"].notna() | df["ArrivalMin"].notna()
     df["Hour"] = (df["AlertMin"] // 60)
     df["TimeInvalid"] = df["AlertTime"].notna() & df["AlertTime"].map(lambda v: v not in (0, " ", "")) & df["AlertMin"].isna()
 
@@ -332,30 +334,143 @@ def load_report(path, sheet=None, progress=None):
     delay = delay.where(delay >= -15)                          # impossible -> unknown
     delay = delay.clip(lower=0)
     delay = delay.where(delay <= 240)                         # > 4 hours = typing mistake
-    df["SendDelay"] = np.where(df["SentDuringAlert"], delay, np.nan)
+    df["RawDelay"] = np.where(df["Sent"], delay, np.nan)
 
     tfa = df["TimeFromAlert"].map(_num)
-    tfa = tfa.where((tfa >= 0) & (tfa <= 1440))
-    df["TimeFromAlert"] = np.where(df["SentDuringAlert"], tfa, np.nan)
-    df["Over25"] = df["TimeFromAlert"] > 25
+    df["RawTFA"] = np.where(df["Sent"], tfa.where((tfa >= 0) & (tfa <= 1440)), np.nan)
     df["ReasonFilled"] = df["ReasonOver25"].map(_filled)
     df["DetailFilled"] = df["DetailProblem"].map(_filled)
     df["NoteFilled"] = df["SpecialNote"].map(_filled)
+    df["ContactFilled"] = df["ContactPerson"].map(_filled)
+    det = df["DetailProblem"].map(lambda v: str(v).lower() if _filled(v) else "")
+    df["Called"] = df["ContactFilled"] | det.str.contains(CALL_PATTERN, regex=True)
     df["PassedIT"] = df["PassTo"].map(lambda v: v is not None and "it" in str(v).lower())
     df["ITDone"] = df["PassedIT"] & df["ITStatus"].map(lambda v: str(v).strip().lower() == "done")
-    df["SecondSend"] = df["NumSent"] >= 2
     df["Month"] = df["Date"].dt.to_period("M").astype(str)
-    keep = ["Date", "Month", "AlertTime", "Hour", "Operator", "CustomerID", "CustomerName", "SensorName",
-            "Signal", "SignalType", "TotalAlert", "DetailProblem", "Outcome", "RespondTeam", "Team",
-            "RespondName", "NumSent", "Sent", "SentDuringAlert", "SentPatrol", "IsSignal", "IsPatrol",
-            "AlertMin", "DespatchMin", "ArrivalMin", "SendDelay", "TimeFromAlert", "Over25",
-            "ReasonOver25", "ReasonFilled", "DetailFilled", "NoteFilled", "SpecialNote", "PassedIT", "ITDone",
-            "SecondSend", "TimeInvalid"]
+    keep = ["Date", "Month", "AlertTime", "Hour", "Operator", "CustomerID", "CustomerName", "ContactPerson",
+            "SensorName", "Signal", "SignalType", "TotalAlert", "DetailProblem", "Outcome", "RespondTeam", "Team",
+            "RespondName", "NumSent", "Sent", "IsPatrol", "AlertMin", "DespatchMin", "ArrivalMin", "HasSendTime",
+            "RawDelay", "RawTFA", "ReasonOver25", "ReasonFilled", "DetailFilled", "NoteFilled", "SpecialNote",
+            "ContactFilled", "Called", "PassedIT", "ITDone", "TimeInvalid"]
     return df[keep].reset_index(drop=True), sheet
 
 
-# --------------------------------------------------------------------------- metrics
-DEFAULT_WEIGHTS = {"Workload": 40, "Send speed": 30, "Problem solving": 20, "Report quality": 10}
+# --------------------------------------------------------------------------- settings
+ALERT_TYPES = ["Intruder", "Fire", "Emergency", "IP Line Break", "Power Down", "Gas"]   # real alarm signals
+ALL_SIGNALS = ALERT_TYPES + ["Recover", "Operation Check", "Other", "(blank)"]
+SEND_CATS = ["Signal alert", "Patrol", "Other reason"]
+REAL_TEAMS = ["ESS_RT", "GPA (Siem Reap)", "RSJS", "Solid (SHV)", "CESS", "Other team"]
+
+# Metric name -> group. Order = column order in the Summary.
+METRICS = [
+    ("Working days", "Workload"),
+    ("Alerts handled", "Workload"),
+    ("Alerts received (selected signals)", "Workload"),
+    ("Customer called %", "Workload"),
+    ("Total alert count", "Workload"),
+    ("RT sends counted", "Send RT"),
+    ("Send with signal alert", "Send RT"),
+    ("Send with patrol", "Send RT"),
+    ("Send other reason", "Send RT"),
+    ("Send rate on alerts %", "Send RT"),
+    ("2nd send (same case)", "Send RT"),
+    ("Signal-alert send by team (columns)", "Send RT"),
+    ("Sends with despatch time", "Delayed send"),
+    ("Total delay (min)", "Delayed send"),
+    ("Average delay (min)", "Delayed send"),
+    ("Max delay (min)", "Delayed send"),
+    ("Delayed sends", "Delayed send"),
+    ("Delayed send %", "Delayed send"),
+    ("On-time send %", "Delayed send"),
+    ("Avg time alert->arrive (min)", "Delayed send"),
+    ("Arrive > 25 min", "Delayed send"),
+    ("> 25 min with reason", "Delayed send"),
+    ("Solved without RT", "Problem solving"),
+    ("Customer verified", "Problem solving"),
+    ("Checked by CCTV", "Problem solving"),
+    ("Passed to IT team", "Problem solving"),
+    ("IT case done", "Problem solving"),
+    ("Special notes written", "Problem solving"),
+    ("Detail filled %", "Report quality"),
+    ("Wrong time entries", "Report quality"),
+    ("Score parts (columns)", "Score"),
+    ("OVERALL SCORE", "Score"),
+    ("Rank", "Score"),
+]
+SCORE_PARTS = ["Workload", "Send speed", "Customer call", "Problem solving", "Report quality"]
+
+BOSS_DEFAULT = {
+    "signals": ["Intruder", "Fire", "Emergency", "IP Line Break"],
+    "teams": ["ESS_RT", "GPA (Siem Reap)", "RSJS", "Solid (SHV)"],
+    "require_call": True,
+    "send_cats": ["Signal alert"],
+    "notime_rule": "patrol_or_other",      # or "by_signal"
+    "threshold": 5,
+    "metrics": ["Working days", "Alerts handled", "Alerts received (selected signals)", "Customer called %",
+                "RT sends counted", "Send with signal alert", "Send rate on alerts %",
+                "Signal-alert send by team (columns)", "Sends with despatch time", "Total delay (min)",
+                "Average delay (min)", "Max delay (min)", "Delayed sends", "Delayed send %",
+                "OVERALL SCORE", "Rank"],
+    "weights": {"Workload": 40, "Send speed": 40, "Customer call": 20, "Problem solving": 0, "Report quality": 0},
+}
+
+
+def default_settings():
+    import copy
+    return copy.deepcopy(BOSS_DEFAULT)
+
+
+def fix_settings(s):
+    """Fill missing keys (old saved settings) with boss default."""
+    d = default_settings()
+    if not isinstance(s, dict):
+        return d
+    for k, v in d.items():
+        if k not in s:
+            s[k] = v
+    for k, v in d["weights"].items():
+        s["weights"].setdefault(k, v)
+    return s
+
+
+def send_category(df, notime_rule="patrol_or_other"):
+    """Every RT send gets ONE category: Signal alert / Patrol / Other reason.
+    - Signal = Patrol Customer                                  -> Patrol
+    - Real alarm signal (Intruder, Fire, ...) WITH despatch or arrival time -> Signal alert
+    - Real alarm signal WITHOUT despatch and arrival time:
+          rule 'patrol_or_other' -> Other reason   (no time = not a real alert response)
+          rule 'by_signal'       -> Signal alert   (follow signal type)
+    - Anything else (Recover, Operation check, Other, blank)    -> Other reason
+    """
+    cat = pd.Series(None, index=df.index, dtype=object)
+    alert = df["SignalType"].isin(ALERT_TYPES)
+    with_time = df["HasSendTime"] if notime_rule == "patrol_or_other" else True
+    cat[df["Sent"]] = "Other reason"
+    cat[df["Sent"] & alert & with_time] = "Signal alert"
+    cat[df["Sent"] & df["IsPatrol"]] = "Patrol"
+    return cat
+
+
+def apply_settings(df, s):
+    """Add the columns that depend on settings. Returns a copy."""
+    d = df.copy()
+    d["SendCat"] = send_category(d, s["notime_rule"])
+    sig_ok = d["SignalType"].isin(s["signals"])
+    call_ok = d["Called"] if s["require_call"] else True
+    d["InScopeAlert"] = sig_ok & call_ok & ~d["IsPatrol"]
+    team_ok = d["Team"].isin(s["teams"])
+    cat_ok = d["SendCat"].isin(s["send_cats"])
+    # signal-alert sends must belong to an in-scope alert (selected signal + called)
+    sa_ok = (d["SendCat"] != "Signal alert") | d["InScopeAlert"]
+    d["Counted"] = d["Sent"] & team_ok & cat_ok & sa_ok
+    d["CountedSA"] = d["Counted"] & (d["SendCat"] == "Signal alert")
+    d["Sends"] = np.where(d["Counted"], d["NumSent"], 0)
+    d["SendDelay"] = np.where(d["CountedSA"], d["RawDelay"], np.nan)
+    d["TimeFromAlert"] = np.where(d["CountedSA"], d["RawTFA"], np.nan)
+    d["Over25"] = d["TimeFromAlert"] > 25
+    d["SecondSend"] = d["Counted"] & (d["NumSent"] >= 2)
+    d["InScope"] = d["InScopeAlert"] | d["Counted"]
+    return d
 
 
 def filter_df(df, date_from=None, date_to=None, operator="All"):
@@ -369,73 +484,112 @@ def filter_df(df, date_from=None, date_to=None, operator="All"):
     return df[m]
 
 
-def summary(df, delay_threshold=5, weights=None, all_df=None):
-    """One row per operator with all evaluation numbers."""
-    weights = weights or DEFAULT_WEIGHTS
-    if df.empty:
+# --------------------------------------------------------------------------- metrics
+def summary_full(d, s):
+    """All metrics, one row per operator. d must come from apply_settings."""
+    thr = s["threshold"]
+    w = s["weights"]
+    d = d[d["InScope"] | d["Operator"].isin(d.loc[d["InScope"], "Operator"])]
+    if d.empty or not d["InScope"].any():
         return pd.DataFrame()
-    g = df.groupby("Operator")
-    out = pd.DataFrame(index=sorted(df["Operator"].unique()))
-    out["Working days"] = g["Date"].nunique()
-    out["Total records"] = g.size()
-    out["Signal alerts handled"] = g["IsSignal"].sum()
-    out["Total alert count"] = g.apply(lambda x: x.loc[x["IsSignal"], "TotalAlert"].sum(), include_groups=False)
-    out["Patrol records"] = g["IsPatrol"].sum()
-    out["Total RT sends"] = g["NumSent"].sum()
-    out["Send during signal alert"] = g["SentDuringAlert"].sum()
-    out["Send for patrol"] = g["SentPatrol"].sum()
-    out["2nd send (same case)"] = g["SecondSend"].sum()
-    out["Send rate on alerts %"] = (out["Send during signal alert"] / out["Signal alerts handled"].replace(0, np.nan) * 100).round(1)
+    ops = sorted(d.loc[d["InScope"], "Operator"].unique())
+    out = pd.DataFrame(index=ops)
+    sc = d[d["InScope"]]
+    al = d[d["InScopeAlert"]]
+    ct = d[d["Counted"]]
+    sa = d[d["CountedSA"]]
+    cnt = lambda frame, col=None: (frame.groupby("Operator").size() if col is None
+                                   else frame.groupby("Operator")[col].sum())
 
-    d = df[df["SentDuringAlert"]]
-    gd = d.groupby("Operator")
-    out["Sends with despatch time"] = gd["SendDelay"].count()
-    out["Total delay (min)"] = gd["SendDelay"].sum().round(0)
-    out["Average delay (min)"] = gd["SendDelay"].mean().round(2)
-    out["Max delay (min)"] = gd["SendDelay"].max()
-    out[f"Delayed sends (> {delay_threshold} min)"] = gd["SendDelay"].apply(lambda s: (s > delay_threshold).sum())
-    out["Delayed send %"] = (out[f"Delayed sends (> {delay_threshold} min)"] / out["Sends with despatch time"].replace(0, np.nan) * 100).round(1)
+    out["Working days"] = d.groupby("Operator")["Date"].nunique()   # days with any record
+    out["Alerts handled"] = cnt(al)
+    sig_only = d[d["SignalType"].isin(s["signals"]) & ~d["IsPatrol"]]
+    out["Alerts received (selected signals)"] = cnt(sig_only)
+    out["Customer called %"] = (cnt(sig_only, "Called") / out["Alerts received (selected signals)"].replace(0, np.nan) * 100).round(1)
+    out["Total alert count"] = cnt(al, "TotalAlert")
+    out["RT sends counted"] = cnt(ct, "Sends")
+    for cat, name in [("Signal alert", "Send with signal alert"), ("Patrol", "Send with patrol"),
+                      ("Other reason", "Send other reason")]:
+        out[name] = cnt(ct[ct["SendCat"] == cat], "Sends")
+    out["Send rate on alerts %"] = (cnt(sa) / out["Alerts handled"].replace(0, np.nan) * 100).round(1)
+    out["2nd send (same case)"] = cnt(d, "SecondSend")
+    for t in s["teams"]:
+        out[f"SA send: {t}"] = cnt(sa[sa["Team"] == t], "Sends")
+
+    gd = sa.groupby("Operator")["SendDelay"]
+    out["Sends with despatch time"] = gd.count()
+    out["Total delay (min)"] = gd.sum().round(0)
+    out["Average delay (min)"] = gd.mean().round(2)
+    out["Max delay (min)"] = gd.max()
+    out["Delayed sends"] = gd.apply(lambda x: (x > thr).sum())
+    out["Delayed send %"] = (out["Delayed sends"] / out["Sends with despatch time"].replace(0, np.nan) * 100).round(1)
     out["On-time send %"] = (100 - out["Delayed send %"]).round(1)
-    out["Avg time alert->arrive (min)"] = gd["TimeFromAlert"].mean().round(1)
-    out["Arrive > 25 min"] = gd["Over25"].sum()
-    out["> 25 min with reason"] = gd.apply(lambda x: (x["Over25"] & x["ReasonFilled"]).sum(), include_groups=False)
+    out["Avg time alert->arrive (min)"] = sa.groupby("Operator")["TimeFromAlert"].mean().round(1)
+    out["Arrive > 25 min"] = cnt(sa, "Over25")
+    out["> 25 min with reason"] = cnt(sa[sa["Over25"] & sa["ReasonFilled"]])
 
-    s = df[df["IsSignal"]]
-    gs = s.groupby("Operator")
-    out["Solved without RT"] = gs["Sent"].apply(lambda x: (~x).sum())
-    out["Customer verified"] = gs["Outcome"].apply(lambda x: x.str.startswith("Customer verified").sum())
-    out["Checked by CCTV"] = gs["Outcome"].apply(lambda x: (x == "Checked by CCTV").sum())
-    out["Passed to IT team"] = g["PassedIT"].sum()
-    out["IT case done"] = g["ITDone"].sum()
-    out["Special notes written"] = g["NoteFilled"].sum()
-    out["Detail filled %"] = (gs["DetailFilled"].mean() * 100).round(1)   # signal alerts only
-    out["Wrong time entries"] = g["TimeInvalid"].sum()
+    out["Solved without RT"] = cnt(al[~al["Sent"]])
+    out["Customer verified"] = cnt(al[al["Outcome"].str.startswith("Customer verified")])
+    out["Checked by CCTV"] = cnt(al[al["Outcome"] == "Checked by CCTV"])
+    out["Passed to IT team"] = cnt(sc, "PassedIT")
+    out["IT case done"] = cnt(sc, "ITDone")
+    out["Special notes written"] = cnt(sc, "NoteFilled")
+    out["Detail filled %"] = (al.groupby("Operator")["DetailFilled"].mean() * 100).round(1)
+    out["Wrong time entries"] = cnt(sc, "TimeInvalid")
     out = out.fillna(0)
 
-    # ------------- score (0-100) -------------
+    # ---------- score parts 0-100
     def scale(col):
         mx = out[col].max()
         return out[col] / mx * 100 if mx else out[col] * 0
-    work = scale("Signal alerts handled") * 0.6 + scale("Send during signal alert") * 0.4
-    speed = out["On-time send %"].where(out["Sends with despatch time"] > 0, 0)
-    solved = (out["Customer verified"] + out["Checked by CCTV"] + out["> 25 min with reason"] + out["IT case done"])
-    solve = (solved / out["Signal alerts handled"].replace(0, np.nan) * 100).fillna(0).clip(0, 100)
-    solve = solve / solve.max() * 100 if solve.max() else solve
-    quality = (out["Detail filled %"] - (out["Wrong time entries"] / out["Total records"].replace(0, np.nan) * 100).fillna(0)).clip(0, 100)
-    tw = sum(weights.values()) or 1
-    out["Score: Workload"] = work.round(1)
-    out["Score: Send speed"] = speed.round(1)
-    out["Score: Problem solving"] = solve.round(1)
-    out["Score: Report quality"] = quality.round(1)
-    out["OVERALL SCORE"] = ((work * weights["Workload"] + speed * weights["Send speed"] +
-                             solve * weights["Problem solving"] + quality * weights["Report quality"]) / tw).round(1)
+    parts = {
+        "Workload": scale("Alerts handled") * 0.6 + scale("Send with signal alert") * 0.4,
+        "Send speed": out["On-time send %"].where(out["Sends with despatch time"] > 0, 0),
+        "Customer call": out["Customer called %"],
+    }
+    solved = out["Customer verified"] + out["Checked by CCTV"] + out["> 25 min with reason"] + out["IT case done"]
+    ps = (solved / out["Alerts handled"].replace(0, np.nan) * 100).fillna(0).clip(0, 100)
+    parts["Problem solving"] = ps / ps.max() * 100 if ps.max() else ps
+    parts["Report quality"] = (out["Detail filled %"] - (out["Wrong time entries"] /
+                               cnt(sc).reindex(ops).replace(0, np.nan) * 100).fillna(0)).clip(0, 100)
+    tw = sum(v for v in w.values() if v > 0) or 1
+    overall = sum(parts[k] * w.get(k, 0) for k in SCORE_PARTS) / tw
+    for k in SCORE_PARTS:
+        if w.get(k, 0) > 0:
+            out[f"Score: {k}"] = parts[k].round(1)
+    out["OVERALL SCORE"] = overall.round(1)
     out["Rank"] = out["OVERALL SCORE"].rank(ascending=False, method="min").astype(int)
     out.index.name = "Operator"
     return out
 
 
+def select_metrics(full, s):
+    """Keep only the metric columns chosen in settings (and drop send categories not counted)."""
+    if full.empty:
+        return full
+    chosen = set(s["metrics"])
+    hide_cat = {"Signal alert": "Send with signal alert", "Patrol": "Send with patrol", "Other reason": "Send other reason"}
+    cols = []
+    for name, _ in METRICS:
+        if name not in chosen:
+            continue
+        if name == "Signal-alert send by team (columns)":
+            if "Signal alert" in s["send_cats"]:
+                cols += [c for c in full.columns if c.startswith("SA send: ")]
+        elif name == "Score parts (columns)":
+            cols += [c for c in full.columns if c.startswith("Score: ")]
+        elif name in hide_cat.values() and name not in [hide_cat[c] for c in s["send_cats"]]:
+            continue
+        elif name == "Delayed sends":
+            cols.append(name)
+        elif name in full.columns:
+            cols.append(name)
+    out = full[cols].copy()
+    out = out.rename(columns={"Delayed sends": f"Delayed sends (> {s['threshold']} min)"})
+    return out
+
+
 def total_row(summ):
-    """Sum/average row for the whole team."""
     if summ.empty:
         return summ
     t = summ.sum(numeric_only=True)
@@ -444,117 +598,134 @@ def total_row(summ):
             t[c] = round(summ[c].mean(), 1)
         if c.startswith("Max"):
             t[c] = summ[c].max()
-    t["Rank"] = 0
+    if "Rank" in t:
+        t["Rank"] = 0
     return pd.DataFrame([t], index=["TOTAL / AVERAGE"])
 
 
-def pivot(df, by, mask_col=None, value="count"):
-    d = df if mask_col is None else df[df[mask_col]]
-    if d.empty:
+def _add_totals(p):
+    p["TOTAL"] = p.sum(axis=1)
+    p.loc["TOTAL"] = p.sum()
+    return p
+
+
+def signal_table(d, s):
+    a = d[d["InScopeAlert"]]
+    if a.empty:
         return pd.DataFrame()
-    if value == "count":
-        p = pd.crosstab(d["Operator"], d[by])
+    p = pd.crosstab(a["Operator"], a["SignalType"])
+    p = p[[c for c in s["signals"] if c in p.columns]]
+    return _add_totals(p)
+
+
+def category_table(d):
+    """Operator x send category (only counted sends)."""
+    c = d[d["Counted"]]
+    if c.empty:
+        return pd.DataFrame()
+    p = c.pivot_table(index="Operator", columns="SendCat", values="Sends", aggfunc="sum", fill_value=0)
+    p = p[[x for x in SEND_CATS if x in p.columns]]
+    return _add_totals(p)
+
+
+def team_table(d, s, cat=None):
+    c = d[d["Counted"]] if cat is None else d[d["Counted"] & (d["SendCat"] == cat)]
+    if c.empty:
+        return pd.DataFrame()
+    p = c.pivot_table(index="Operator", columns="Team", values="Sends", aggfunc="sum", fill_value=0)
+    p = p[[t for t in s["teams"] if t in p.columns]]
+    return _add_totals(p)
+
+
+def notime_table(df_settings):
+    """Show how sends without despatch/arrival time were classified (all sends, before team filter)."""
+    x = df_settings[df_settings["Sent"]].copy()
+    if x.empty:
+        return pd.DataFrame()
+    x["Time"] = np.where(x["HasSendTime"], "Has time", "No time")
+    p = pd.crosstab([x["SignalType"], x["Time"]], x["SendCat"])
+    p["TOTAL"] = p.sum(axis=1)
+    p.index = [f"{a} | {b}" for a, b in p.index]
+    p.index.name = "Signal | time"
+    p.loc["TOTAL"] = p.sum()
+    return p
+
+
+def delay_bucket_table(d, threshold=5):
+    x = d[d["CountedSA"] & d["SendDelay"].notna()].copy()
+    if x.empty:
+        return pd.DataFrame()
+    t = threshold
+    if 2 < t < 10:
+        bins = [-0.1, 0, 2, t, 10, 15, 25, 60, 10000]
+        labels = ["0 min", "1-2 min", f"3-{t} min", f"{t+1}-10 min", "11-15 min", "16-25 min", "26-60 min", "> 60 min"]
     else:
-        p = d.pivot_table(index="Operator", columns=by, values=value, aggfunc="sum", fill_value=0)
-    p["TOTAL"] = p.sum(axis=1)
-    p.loc["TOTAL"] = p.sum()
-    return p
+        bins = [-0.1, 0, t, 10000] if t > 0 else [-0.1, 0, 10000]
+        labels = ["0 min", f"1-{t} min", f"> {t} min"] if t > 0 else ["0 min", "> 0 min"]
+    x["Bucket"] = pd.cut(x["SendDelay"], bins=bins, labels=labels)
+    return _add_totals(pd.crosstab(x["Operator"], x["Bucket"]))
 
 
-def signal_table(df):
-    p = pivot(df, "SignalType")
-    order = [c for c in ["Patrol Customer"] + SIGNAL_TYPES + ["(blank)", "TOTAL"] if c in p.columns]
-    return p[order]
-
-
-def team_table(df, during_alert_only=False):
-    d = df[df["SentDuringAlert"]] if during_alert_only else df[df["Sent"]]
-    if d.empty:
+def outcome_table(d):
+    a = d[d["InScopeAlert"]]
+    if a.empty:
         return pd.DataFrame()
-    p = d.pivot_table(index="Operator", columns="Team", values="NumSent", aggfunc="sum", fill_value=0)
-    p = p[[c for c in TEAMS if c in p.columns]]
-    p["TOTAL"] = p.sum(axis=1)
-    p.loc["TOTAL"] = p.sum()
-    return p
+    return _add_totals(pd.crosstab(a["Operator"], a["Outcome"]))
 
 
-def delay_bucket_table(df, threshold=5):
-    d = df[df["SentDuringAlert"] & df["SendDelay"].notna()].copy()
-    if d.empty:
+def monthly_table(d, what="alerts"):
+    x = d[d["InScopeAlert"]] if what == "alerts" else d[d["CountedSA"]]
+    if x.empty:
         return pd.DataFrame()
-    bins = [-0.1, 0, 2, threshold, 10, 15, 25, 60, 10000]
-    labels = ["0 min", "1-2 min", f"3-{threshold} min", f"{threshold+1}-10 min", "11-15 min", "16-25 min", "26-60 min", "> 60 min"]
-    if threshold <= 2 or threshold >= 10:
-        bins = [-0.1, 0, threshold, 10000]
-        labels = ["0 min", f"1-{threshold} min", f"> {threshold} min"]
-    d["Bucket"] = pd.cut(d["SendDelay"], bins=bins, labels=labels)
-    p = pd.crosstab(d["Operator"], d["Bucket"])
-    p["TOTAL"] = p.sum(axis=1)
-    p.loc["TOTAL"] = p.sum()
-    return p
+    return _add_totals(pd.crosstab(x["Operator"], x["Month"]))
 
 
-def outcome_table(df):
-    return pivot(df, "Outcome", mask_col="IsSignal")
-
-
-def monthly_table(df, metric="IsSignal"):
-    d = df[df[metric]] if df[metric].dtype == bool else df
-    if d.empty:
+def hourly_table(d):
+    x = d[d["InScopeAlert"] & d["Hour"].notna()]
+    if x.empty:
         return pd.DataFrame()
-    p = pd.crosstab(d["Operator"], d["Month"])
-    p["TOTAL"] = p.sum(axis=1)
-    p.loc["TOTAL"] = p.sum()
-    return p
-
-
-def hourly_table(df):
-    d = df[df["IsSignal"] & df["Hour"].notna()]
-    if d.empty:
-        return pd.DataFrame()
-    p = pd.crosstab(d["Operator"], d["Hour"].astype(int))
+    p = pd.crosstab(x["Operator"], x["Hour"].astype(int))
     p.columns = [f"{h:02d}h" for h in p.columns]
-    p["TOTAL"] = p.sum(axis=1)
-    p.loc["TOTAL"] = p.sum()
-    return p
+    return _add_totals(p)
 
 
-def daily_table(df):
-    if df.empty:
+def daily_table(d, s):
+    x = d[d["InScope"]]
+    if x.empty:
         return pd.DataFrame()
-    g = df.groupby(["Date", "Operator"])
+    g = x.groupby(["Date", "Operator"])
     out = pd.DataFrame({
-        "Signal alerts": g["IsSignal"].sum(),
-        "Patrol": g["IsPatrol"].sum(),
-        "Send during alert": g["SentDuringAlert"].sum(),
-        "RT sends total": g["NumSent"].sum(),
+        "Alerts handled": g["InScopeAlert"].sum(),
+        "Send with signal alert": g.apply(lambda y: y.loc[y["CountedSA"], "Sends"].sum(), include_groups=False),
+        "RT sends counted": g["Sends"].sum(),
         "Avg delay (min)": g["SendDelay"].mean().round(1),
-        "Arrive > 25 min": g["Over25"].sum(),
-        "Passed to IT": g["PassedIT"].sum(),
+        f"Delayed (> {s['threshold']} min)": g["SendDelay"].apply(lambda v: (v > s["threshold"]).sum()),
     }).reset_index()
     out["Date"] = out["Date"].dt.strftime("%Y-%m-%d")
     return out
 
 
-def delayed_list(df, threshold=5):
-    d = df[df["SentDuringAlert"] & (df["SendDelay"] > threshold)].copy()
-    d["Alert time"] = d["AlertMin"].map(_fmt_min)
-    d["Despatch time"] = d["DespatchMin"].map(_fmt_min)
-    d["Date"] = d["Date"].dt.strftime("%Y-%m-%d")
-    return d[["Date", "Operator", "CustomerID", "CustomerName", "SignalType", "Alert time", "Despatch time",
+def delayed_list(d, threshold=5):
+    x = d[d["CountedSA"] & (d["SendDelay"] > threshold)].copy()
+    x["Alert time"] = x["AlertMin"].map(_fmt_min)
+    x["Despatch time"] = x["DespatchMin"].map(_fmt_min)
+    x["Date"] = x["Date"].dt.strftime("%Y-%m-%d")
+    return x[["Date", "Operator", "CustomerID", "CustomerName", "SignalType", "Alert time", "Despatch time",
               "SendDelay", "Team", "RespondName", "TimeFromAlert", "ReasonOver25", "DetailProblem"]] \
         .rename(columns={"SendDelay": "Delay (min)", "TimeFromAlert": "Alert->arrive (min)", "SignalType": "Signal"}) \
         .sort_values("Delay (min)", ascending=False)
 
 
-def records(df):
-    d = df.copy()
-    d["Date"] = d["Date"].dt.strftime("%Y-%m-%d")
-    d["Alert time"] = d["AlertMin"].map(_fmt_min)
-    d["Despatch time"] = d["DespatchMin"].map(_fmt_min)
-    return d[["Date", "Alert time", "Operator", "CustomerID", "CustomerName", "SignalType", "TotalAlert",
-              "DetailProblem", "Outcome", "Team", "RespondName", "NumSent", "Despatch time", "SendDelay",
-              "TimeFromAlert", "ReasonOver25", "SpecialNote"]]
+def records(d):
+    x = d[d["InScope"]].copy()
+    x["Date"] = x["Date"].dt.strftime("%Y-%m-%d")
+    x["Alert time"] = x["AlertMin"].map(_fmt_min)
+    x["Despatch time"] = x["DespatchMin"].map(_fmt_min)
+    x["Called"] = np.where(x["Called"], "Yes", "No")
+    x["Send category"] = x["SendCat"].where(x["Counted"], "")
+    return x[["Date", "Alert time", "Operator", "CustomerID", "CustomerName", "ContactPerson", "Called",
+              "SignalType", "DetailProblem", "Team", "Send category", "Sends", "Despatch time", "SendDelay",
+              "TimeFromAlert", "ReasonOver25"]]
 
 
 def _fmt_min(m):
@@ -564,15 +735,20 @@ def _fmt_min(m):
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
-SCORE_HELP = """HOW THE SCORE IS CALCULATED (0-100 for each part)
+def settings_text(s):
+    return (f"Signals: {', '.join(s['signals'])}  |  Teams: {', '.join(t.split(' ')[0] for t in s['teams'])}  |  "
+            f"{'Customer called only' if s['require_call'] else 'All alerts (called or not)'}  |  "
+            f"Sends counted: {', '.join(s['send_cats'])}  |  Delay limit: {s['threshold']} min")
 
-Workload        = 60% x (signal alerts handled / highest operator) + 40% x (send during alert / highest operator)
-Send speed      = On-time send %  (sends where Despatch time - Alert time <= delay limit)
+
+SCORE_HELP = """HOW THE SCORE IS CALCULATED (each part 0-100, only parts with weight > 0 are used)
+
+Workload        = 60% x (alerts handled / highest operator) + 40% x (send with signal alert / highest operator)
+Send speed      = On-time send %  (despatch time - alert time <= delay limit)
+Customer call   = Customer called %  (alerts of the selected signals where customer was called)
 Problem solving = (customer verified + checked by CCTV + >25 min cases with reason + IT cases done)
-                  / signal alerts handled, then compared to the best operator (=100)
+                  / alerts handled, compared to the best operator (=100)
 Report quality  = Detail Problem filled %  minus  wrong time entries %
 
-OVERALL SCORE   = weighted average of the 4 parts (weights can be changed)
-
-NOTE: Workload uses raw totals, so an operator who worked fewer days or a quieter shift
-gets a lower workload score. Look at 'Working days' when you compare."""
+OVERALL SCORE   = weighted average of the parts. Boss default: Workload 40, Send speed 40, Customer call 20.
+NOTE: Workload uses raw totals - an operator who worked fewer days gets a lower workload score."""

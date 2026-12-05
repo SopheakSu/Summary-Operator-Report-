@@ -1,6 +1,18 @@
 OPERATOR EVALUATION SYSTEM - ESS Customer Care
 =============================================
 
+WHAT'S NEW (version 2)
+- Settings... button: choose signal types, response teams, "customer called only",
+  Send RT categories, delay limit, which numbers (metrics) to show, and score weights.
+- Send RT split into 3: Signal alert / Patrol / Other reason. Sends with no despatch time
+  and no arrival time count as Patrol (if signal = Patrol) or Other reason.
+- Profiles: "Boss default" (Intruder, Fire, Emergency, IP Line Break | ESS_RT, GPA, RSJS, Solid |
+  customer called only | Signal alert sends only | delayed send > 5 min). Save your own with
+  "Save as profile...".
+
+UPDATE ON GITHUB: replace app.py, engine.py, export_excel.py (and README.txt) in the repository.
+The workflow builds a new exe automatically - download it from the Actions tab.
+
 WHAT IT DOES
 Reads the daily report (.xlsb / .xlsx), sheet "OP_RT_IT Report(2026)", and shows real numbers
 for each operator: signal alerts, RT / GPA / Solid / CESS / RSJS sends, send during alert,
