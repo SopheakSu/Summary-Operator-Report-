@@ -1,7 +1,14 @@
 OPERATOR EVALUATION SYSTEM - ESS Customer Care
 =============================================
 
-WHAT'S NEW (version 2)
+WHAT'S NEW (version 3)
+- Daily report, Weekly report, Monthly report tabs for any date range.
+  Weeks restart each month: 1-7, 8-14, 15-21, 22-28, 29-end.
+- Each report: all metrics list, or one metric as operators x periods grid.
+- Excel export now has: Summary, Daily/Weekly/Monthly report, and Daily/Weekly/Monthly by metric.
+UPDATE ON GITHUB: replace app.py, engine.py, export_excel.py, README.txt.
+
+VERSION 2
 - Settings... button: choose signal types, response teams, "customer called only",
   Send RT categories, delay limit, which numbers (metrics) to show, and score weights.
 - Send RT split into 3: Signal alert / Patrol / Other reason. Sends with no despatch time

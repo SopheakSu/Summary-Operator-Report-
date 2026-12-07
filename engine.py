@@ -752,3 +752,118 @@ Report quality  = Detail Problem filled %  minus  wrong time entries %
 
 OVERALL SCORE   = weighted average of the parts. Boss default: Workload 40, Send speed 40, Customer call 20.
 NOTE: Workload uses raw totals - an operator who worked fewer days gets a lower workload score."""
+
+
+# --------------------------------------------------------------------------- totals & period reports
+def total_full(full, label="TOTAL", days=None):
+    """Team total of summary_full: counts are summed, rates are recalculated (weighted)."""
+    if full.empty:
+        return full
+    t = full.sum(numeric_only=True)
+    div = lambda a, b: round(a / b * 100, 1) if b else 0.0
+    rec = full.get("Alerts received (selected signals)")
+    if rec is not None:
+        t["Customer called %"] = div((rec * full["Customer called %"] / 100).sum(), rec.sum())
+    t["Send rate on alerts %"] = div(full["Send with signal alert"].sum(), full["Alerts handled"].sum())
+    n = full["Sends with despatch time"].sum()
+    t["Average delay (min)"] = round(full["Total delay (min)"].sum() / n, 2) if n else 0.0
+    t["Max delay (min)"] = full["Max delay (min)"].max()
+    t["Delayed send %"] = div(full["Delayed sends"].sum(), n)
+    t["On-time send %"] = round(100 - t["Delayed send %"], 1) if n else 0.0
+    w = full["Sends with despatch time"]
+    t["Avg time alert->arrive (min)"] = round((full["Avg time alert->arrive (min)"] * w).sum() / n, 1) if n else 0.0
+    t["Detail filled %"] = round(((full["Detail filled %"] * full["Alerts handled"]).sum() /
+                                  full["Alerts handled"].sum()), 1) if full["Alerts handled"].sum() else 0.0
+    t["Working days"] = days if days is not None else full["Working days"].max()   # calendar days, not a sum
+    for c in full.columns:
+        if c.startswith("Score") or c == "OVERALL SCORE":
+            t[c] = round(full[c].mean(), 1)
+    t["Rank"] = 0
+    return pd.DataFrame([t], index=[label])
+
+
+def total_selected(full, s, label="TOTAL / ALL OPERATORS", days=None):
+    return select_metrics(total_full(full, label, days), s)
+
+
+def total_row(summ):        # kept for old callers
+    if summ.empty:
+        return summ
+    t = summ.sum(numeric_only=True)
+    for c in summ.columns:
+        if "%" in c or "Average" in c or "Avg" in c or c.startswith("Score") or c == "OVERALL SCORE":
+            t[c] = round(summ[c].mean(), 1)
+        if c.startswith("Max"):
+            t[c] = summ[c].max()
+    if "Rank" in t:
+        t["Rank"] = 0
+    return pd.DataFrame([t], index=["TOTAL / AVERAGE"])
+
+
+def week_of_month(day):
+    """1-7 -> 1, 8-14 -> 2, 15-21 -> 3, 22-28 -> 4, 29-31 -> 5 (starts again every month)."""
+    return min((day - 1) // 7 + 1, 5)
+
+
+def period_keys(dates, level):
+    """Return (sort key, label, first day, last day) for each date."""
+    dates = pd.to_datetime(dates)
+    if level == "daily":
+        key = dates.dt.strftime("%Y-%m-%d")
+        return key, key + " (" + dates.dt.strftime("%a") + ")"
+    if level == "monthly":
+        key = dates.dt.strftime("%Y-%m")
+        return key, dates.dt.strftime("%Y-%m (%B)")
+    # weekly
+    w = dates.dt.day.map(week_of_month)
+    start = (w - 1) * 7 + 1
+    end = np.where(w == 5, dates.dt.days_in_month, start + 6)
+    key = dates.dt.strftime("%Y-%m") + "-W" + w.astype(str)
+    label = (dates.dt.strftime("%Y-%m") + " W" + w.astype(str) + " (" + start.map("{:02d}".format) + "-" +
+             pd.Series(end, index=dates.index).map("{:02d}".format) + " " + dates.dt.strftime("%b") + ")")
+    return key, label
+
+
+def period_report(period_df, s, level, operator="All"):
+    """Long table: one block per day / week / month, one row per operator + team total row.
+    period_df = data with settings applied, already filtered by date (ALL operators, so the rank
+    inside each period compares all operators)."""
+    if period_df.empty:
+        return pd.DataFrame()
+    keys, labels = period_keys(period_df["Date"], level)
+    out = []
+    for k in sorted(keys.unique()):
+        m = keys == k
+        sub = period_df[m]
+        full = summary_full(sub, s)
+        if full.empty:
+            continue
+        lab = labels[m].iloc[0]
+        if operator != "All":
+            if operator not in full.index:
+                continue
+            sel = select_metrics(full.loc[[operator]], s)
+        else:
+            sel = pd.concat([select_metrics(full, s), total_selected(full, s, "TOTAL", sub["Date"].nunique())])
+        sel.insert(0, "Operator", sel.index)
+        sel.insert(0, "Period", lab)
+        out.append(sel)
+    if not out:
+        return pd.DataFrame()
+    r = pd.concat(out, ignore_index=True)
+    return r
+
+
+def period_pivot(report, metric, overall=None):
+    """Operators (rows) x periods (columns) for one metric. overall = Series of whole-range values."""
+    if report.empty or metric not in report.columns:
+        return pd.DataFrame()
+    order = list(dict.fromkeys(report["Period"]))
+    p = report.pivot_table(index="Operator", columns="Period", values=metric, aggfunc="first")
+    p = p[[c for c in order if c in p.columns]]
+    rows = [o for o in p.index if o != "TOTAL"] + (["TOTAL"] if "TOTAL" in p.index else [])
+    p = p.loc[rows]
+    if overall is not None:
+        p["WHOLE RANGE"] = overall.reindex(p.index)
+    p.index.name = "Operator"
+    return p

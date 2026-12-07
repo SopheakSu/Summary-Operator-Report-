@@ -84,9 +84,9 @@ class Table(ttk.Frame):
         for c in cols:
             self.tree.heading(c, text=c, command=lambda c=c: self.sort(c))
             w = max(70, min(260, len(c) * 7 + 10))
-            if c == cols[0]:
-                longest = d[c].astype(str).str.len().max() if len(d) else 10
-                w = max(w, min(420, int(longest) * 7 + 16), 130)
+            if c == cols[0] or d[c].dtype == object or str(d[c].dtype).startswith("str"):
+                longest = d[c].head(2000).astype(str).str.len().max() if len(d) else 10
+                w = max(w, min(440, int(longest) * 8 + 20), 110 if c != cols[0] else 130)
             self.tree.column(c, width=w, anchor="w" if c == cols[0] else "e", stretch=False)
         self._fill(d.head(max_rows))
 
@@ -99,7 +99,8 @@ class Table(ttk.Frame):
                     vals.append("" if pd.isna(v) else (f"{v:,.0f}" if v == int(v) else f"{v:,.2f}"))
                 else:
                     vals.append("" if v is None else str(v))
-            tag = "total" if str(row[0]).startswith("TOTAL") else ("odd" if i % 2 else "")
+            is_tot = str(row[0]).startswith("TOTAL") or (len(row) > 1 and str(row[1]).startswith("TOTAL"))
+            tag = "total" if is_tot else ("odd" if i % 2 else "")
             self.tree.insert("", "end", values=vals, tags=(tag,))
 
     def sort(self, col):
@@ -118,6 +119,56 @@ class Table(ttk.Frame):
 
 
 BOSS = "Boss default"
+
+
+class PeriodTab(ttk.Frame):
+    """Daily / weekly / monthly report: list of all metrics, or one metric as operator x period grid."""
+
+    def __init__(self, master, level, on_need):
+        super().__init__(master)
+        self.level, self.on_need = level, on_need
+        self.report, self.overall = None, None
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=3)
+        self.mode = tk.StringVar(value="list")
+        ttk.Radiobutton(bar, text="All metrics (each period, each operator)", variable=self.mode, value="list",
+                        command=self.refresh).pack(side="left", padx=6)
+        ttk.Radiobutton(bar, text="One metric by period:", variable=self.mode, value="grid",
+                        command=self.refresh).pack(side="left", padx=(12, 2))
+        self.metric = tk.StringVar()
+        self.metric_cb = ttk.Combobox(bar, textvariable=self.metric, width=34, state="readonly")
+        self.metric_cb.pack(side="left")
+        self.metric_cb.bind("<<ComboboxSelected>>", lambda e: (self.mode.set("grid"), self.refresh()))
+        self.info = ttk.Label(bar, foreground="#595959")
+        self.info.pack(side="left", padx=12)
+        if level == "weekly":
+            self.info.config(text="Weeks: 1-7, 8-14, 15-21, 22-28, 29-end of month (start again each month)")
+        self.table = Table(self)
+        self.table.pack(fill="both", expand=True)
+
+    def set_data(self, report, overall):
+        self.report, self.overall = report, overall
+        if report is None or report.empty:
+            self.metric_cb["values"] = []
+        else:
+            mets = [c for c in report.columns if c not in ("Period", "Operator")]
+            self.metric_cb["values"] = mets
+            if self.metric.get() not in mets:
+                self.metric.set(mets[1] if len(mets) > 1 else mets[0])
+        self.refresh()
+
+    def clear(self):
+        self.report = None
+
+    def refresh(self):
+        if self.report is None:
+            self.on_need(self)
+            return
+        if self.mode.get() == "list" or self.report.empty:
+            self.table.show(self.report, index=False)
+        else:
+            ov = self.overall[self.metric.get()] if self.overall is not None and self.metric.get() in self.overall else None
+            self.table.show(engine.period_pivot(self.report, self.metric.get(), ov))
 
 
 class SettingsDialog(tk.Toplevel):
@@ -473,12 +524,19 @@ class App(tk.Tk):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=8, pady=(4, 8))
         self.tabs = {}
-        for name in ["Summary", "Score", "Signal types", "Send RT by category", "Send RT by team",
-                     "Signal-alert send by team", "Send delay", "Delayed send list", "Problem solving",
-                     "Monthly", "Busy hours", "Daily", "Records", "No-time sends check"]:
-            t = Table(self.nb)
+        self.ptabs = {}
+        for name in ["Summary", "Daily report", "Weekly report", "Monthly report", "Score", "Signal types",
+                     "Send RT by category", "Send RT by team", "Signal-alert send by team", "Send delay",
+                     "Delayed send list", "Problem solving", "Busy hours", "Records", "No-time sends check"]:
+            if name.endswith(" report"):
+                lvl = name.split()[0].lower()
+                t = PeriodTab(self.nb, lvl, self._fill_period)
+                self.ptabs[lvl] = t
+            else:
+                t = Table(self.nb)
             self.nb.add(t, text=name)
             self.tabs[name] = t
+        self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         self.chart_tab = ttk.Frame(self.nb)
         self.nb.add(self.chart_tab, text="Charts")
         self._build_chart_tab()
@@ -644,7 +702,8 @@ class App(tk.Tk):
             t.index.name = "Item"
             self.tabs["Summary"].show(t)
         else:
-            put("Summary", pd.concat([summ, engine.total_row(summ)]) if not summ.empty else summ)
+            put("Summary", pd.concat([summ, engine.total_selected(full, s, days=self.df["Date"].nunique())])
+                if not summ.empty else summ)
         if not full_all.empty:
             sc_cols = ["Working days", "Alerts handled", "Customer called %", "Send with signal alert",
                        "On-time send %"] + [c for c in full_all.columns if c.startswith("Score: ")] + ["OVERALL SCORE", "Rank"]
@@ -659,9 +718,7 @@ class App(tk.Tk):
         put("Send delay", engine.delay_bucket_table(d, thr))
         self.tabs["Delayed send list"].show(engine.delayed_list(d, thr), index=False)
         put("Problem solving", engine.outcome_table(d))
-        put("Monthly", engine.monthly_table(d, "alerts"))
         put("Busy hours", engine.hourly_table(d))
-        self.tabs["Daily"].show(engine.daily_table(d, s), index=False)
         self.tabs["Records"].show(engine.records(d), index=False)
         self.tabs["No-time sends check"].show(engine.notime_table(d))
         self.nb.tab(self.tabs["Delayed send list"], text=f"Delayed send list (> {thr} min)")
@@ -683,7 +740,35 @@ class App(tk.Tk):
             k["Overall score"].config(text=f"{full['OVERALL SCORE'].iloc[0]:.1f}  (#{full['Rank'].iloc[0]})"
                                       if op != "All" else f"avg {full['OVERALL SCORE'].mean():.1f}")
         self.full, self.full_all = full, full_all
+        self.period, self.cur_op = period, op
+        self._swap = sw
+        ov = summ.copy()
+        if op == "All" and not summ.empty:
+            ov = pd.concat([summ, engine.total_selected(full, s, "TOTAL", d["Date"].nunique())])
+        self.overall_sel = ov
+        for t in self.ptabs.values():
+            t.clear()
+        self._tab_changed()
         self.draw_chart()
+
+    def _tab_changed(self, _=None):
+        try:
+            w = self.nametowidget(self.nb.select())
+        except Exception:
+            return
+        if isinstance(w, PeriodTab) and w.report is None and getattr(self, "period", None) is not None:
+            self._fill_period(w)
+
+    def _fill_period(self, tab):
+        if getattr(self, "period", None) is None:
+            return
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            rep = engine.period_report(self.period, self.settings, tab.level, self.cur_op)
+        finally:
+            self.config(cursor="")
+        tab.set_data(rep, self.overall_sel)
 
     # ------------------------------------------------------------------ charts
     def draw_chart(self):
@@ -757,6 +842,27 @@ class App(tk.Tk):
                 f[cols].plot(kind="barh", ax=ax, color=COLORS[:len(cols)], width=0.8)
                 ax.set_title("Score parts (0-100)", loc="left", fontsize=12, fontweight="bold")
                 ax.legend(fontsize=8)
+            elif name in CHARTS[13:16]:
+                lvl = "daily" if "Daily" in name else "weekly"
+                rep = engine.period_report(self.period, s, lvl, "All")
+                tot = rep[rep["Operator"] == "TOTAL"] if not rep.empty else rep
+                if tot.empty:
+                    ax.text(0.5, 0.5, "No data", ha="center")
+                else:
+                    x = range(len(tot))
+                    if "delayed" in name:
+                        dcol = [c for c in tot.columns if c.startswith("Delayed sends")]
+                        if dcol:
+                            ax.bar(x, tot[dcol[0]], color=COLORS[3], label=dcol[0])
+                    else:
+                        ax.plot(x, tot["Alerts handled"], marker="o", color=COLORS[0], label="Alerts handled")
+                        if "Send with signal alert" in tot:
+                            ax.plot(x, tot["Send with signal alert"], marker="o", color=COLORS[1], label="Send with signal alert")
+                    ax.set_xticks(list(x))
+                    ax.set_xticklabels([p.split(" (")[0] if lvl == "daily" else p.split(" (")[0] + "\n" + p.split("(")[1][:-1]
+                                        for p in tot["Period"]], fontsize=7, rotation=90 if lvl == "daily" else 0)
+                    ax.legend(fontsize=8)
+                    ax.set_title(name, loc="left", fontsize=12, fontweight="bold")
             ax.spines[["top", "right"]].set_visible(False)
             ax.grid(axis="x", color="#E5E5E5")
             ax.set_axisbelow(True)
@@ -811,6 +917,9 @@ CHARTS = [
     "Busy hours (hour of day)",
     "Overall score (all operators)",
     "Score parts",
+    "Weekly report - alerts & sends (team total)",
+    "Weekly report - delayed sends (team total)",
+    "Daily report - alerts & sends (team total)",
 ]
 
 HELP_TEXT = """WHAT EACH NUMBER MEANS  (data from sheet OP_RT_IT Report)
@@ -845,6 +954,13 @@ DELAYED SEND RT  ('Time (Delayed send RT)' column is empty, so the program calcu
   Option 2: Total delay (sum of minutes) and Average delay
   Sends with despatch time = signal-alert sends that have both times (only these can be measured)
   Delays more than 4 hours are treated as typing mistakes and not counted.
+
+DAILY / WEEKLY / MONTHLY REPORT TABS
+  Every metric for each day, week or month, for each operator + a TOTAL row for the team.
+  Weeks restart every month: W1 = 1-7, W2 = 8-14, W3 = 15-21, W4 = 22-28, W5 = 29 to end of month.
+  'One metric by period' = operators (rows) x days/weeks/months (columns) + WHOLE RANGE column.
+  TOTAL rows: counts are added up; % and averages are recalculated from the totals (not averaged).
+  Rank and score are compared inside each period.
 
 OTHER METRICS (tick them in Settings > Metrics to show)
   Arrive > 25 min, Solved without RT, Customer verified, Checked by CCTV, Passed to IT team,

@@ -33,6 +33,57 @@ def _write(ws_name, df, writer, fmt, title, index=True, note=None):
 
 
 
+def _write_period(ws_name, rep, writer, fmt, title, note):
+    """Long report: bold TOTAL rows, blank line feel by shading each period block."""
+    ws, start = _write(ws_name, rep, writer, fmt, title, index=False, note=note)
+    if rep is None or rep.empty:
+        return
+    ws.set_column(0, 0, 24)
+    ws.set_column(1, 1, 16)
+    ops = list(rep["Operator"])
+    for i, o in enumerate(ops):
+        if o == "TOTAL":
+            ws.set_row(start + 1 + i, None, fmt["bold"])
+    ws.freeze_panes(start + 1, 2)
+
+
+def _write_blocks(ws_name, rep, overall, writer, fmt, title, note):
+    """One small table per metric: operators (rows) x periods (columns)."""
+    ws = writer.book.add_worksheet(ws_name)
+    writer.sheets[ws_name] = ws
+    ws.write(0, 0, title, fmt["title"])
+    ws.write(1, 0, note, fmt["note"])
+    if rep is None or rep.empty:
+        ws.write(3, 0, "No data for this filter")
+        return
+    ws.set_column(0, 0, 24)
+    mets = [c for c in rep.columns if c not in ("Period", "Operator")]
+    r = 3
+    for m in mets:
+        ov = overall[m] if overall is not None and m in overall else None
+        p = engine.period_pivot(rep, m, ov)
+        if p.empty:
+            continue
+        ws.write(r, 0, m, fmt["block"])
+        r += 1
+        ws.write(r, 0, "Operator", fmt["hdr"])
+        for j, c in enumerate(p.columns, start=1):
+            ws.write(r, j, str(c), fmt["hdr"])
+        ws.set_row(r, 32)
+        for i, (idx, row) in enumerate(p.iterrows(), start=1):
+            f = fmt["bold"] if str(idx) == "TOTAL" else None
+            ws.write(r + i, 0, idx, f)
+            for j, v in enumerate(row, start=1):
+                if pd.isna(v):
+                    ws.write_blank(r + i, j, None, f)
+                else:
+                    ws.write_number(r + i, j, float(v), f)
+        r += len(p) + 3
+    ncol = rep["Period"].nunique() + 1
+    ws.set_column(1, ncol, 13)
+    ws.freeze_panes(3, 1)
+
+
 def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""):
     """period = data with settings applied, filtered by date (all operators)."""
     thr = s["threshold"]
@@ -49,6 +100,7 @@ def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""
                                   "valign": "vcenter", "align": "center", "border": 1}),
             "bold": wb.add_format({"bold": True, "bg_color": "#DDEBF7"}),
             "label": wb.add_format({"bold": True}),
+            "block": wb.add_format({"bold": True, "font_size": 12, "font_color": "#1F3864", "bottom": 2}),
         }
 
         info = wb.add_worksheet("Info")
@@ -76,10 +128,22 @@ def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""
         if summ.empty:
             _write("Summary", None, writer, fmt, "No data")
             return path
-        fullt = pd.concat([summ, engine.total_row(summ)])
+        fullt = pd.concat([summ, engine.total_selected(full, s, days=d["Date"].nunique())])
         fullt.index.name = "Operator"
         _write("Summary", fullt, writer, fmt, "Summary by operator",
                note=engine.settings_text(s))
+        # ---------- daily / weekly / monthly reports
+        overall = fullt.rename(index={fullt.index[-1]: "TOTAL"}) if operator == "All" else fullt
+        note = engine.settings_text(s)
+        for lvl, nm in [("daily", "Daily"), ("weekly", "Weekly"), ("monthly", "Monthly")]:
+            rep = engine.period_report(period, s, lvl, operator)
+            extra = "  |  Weeks: 1-7, 8-14, 15-21, 22-28, 29-end of month" if lvl == "weekly" else ""
+            _write_period(f"{nm} report", rep, writer, fmt,
+                          f"{nm} report - every {lvl[:-2] if lvl != 'daily' else 'day'}, each operator + team TOTAL",
+                          note + extra)
+            _write_blocks(f"{nm} by metric", rep, overall, writer, fmt,
+                          f"{nm} report by metric (operators x {'days' if lvl == 'daily' else lvl[:-2] + 's'})",
+                          note + extra)
         sc_cols = ["Working days", "Alerts handled", "Customer called %", "Send with signal alert",
                    "On-time send %"] + [c for c in full_all.columns if c.startswith("Score: ")] + ["OVERALL SCORE", "Rank"]
         sc = full_all[sc_cols].sort_values("OVERALL SCORE", ascending=False)
@@ -95,8 +159,6 @@ def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""
             ("Signal-alert send by team", engine.team_table(d, s, "Signal alert"), "Send with signal alert by team"),
             ("Send delay", engine.delay_bucket_table(d, thr), "How fast operator sent RT after signal alert"),
             ("Problem solving", engine.outcome_table(d), "How alerts were handled / closed (from Detail Problem)"),
-            ("Monthly alerts", engine.monthly_table(d, "alerts"), "Alerts handled per month"),
-            ("Monthly sends", engine.monthly_table(d, "sends"), "Signal-alert sends per month"),
             ("Busy hours", engine.hourly_table(d), "Alerts by hour of day"),
             ("No-time sends check", engine.notime_table(d), "How each send was classified (all teams)"),
         ]
@@ -104,7 +166,6 @@ def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""
             _write(name, t, writer, fmt, title)
         _write("Delayed send list", engine.delayed_list(d, thr), writer, fmt,
                f"Signal-alert sends later than {thr} min after alert", index=False)
-        _write("Daily", engine.daily_table(d, s), writer, fmt, "Daily numbers by operator", index=False)
         _write("Records", engine.records(d), writer, fmt, "Records used in this evaluation", index=False)
 
         # ---------- charts linked to Summary sheet
