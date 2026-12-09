@@ -1,7 +1,14 @@
 OPERATOR EVALUATION SYSTEM - ESS Customer Care
 =============================================
 
-WHAT'S NEW (version 3)
+WHAT'S NEW (version 4)
+- Grade tab: simple A-D grade per operator (like the Response team sheet):
+  Signal alerts handled, Send during signal alert, Send <= 5 min VS > 5 min, Final grade.
+- Settings > Grade ranges: change A/B/C limits, minimum sends, per-month scaling.
+- Excel export: new "Grade" sheet (yellow/orange layout + breakdown ranges) and "Grade by month".
+UPDATE ON GITHUB: replace app.py, engine.py, export_excel.py, README.txt.
+
+VERSION 3
 - Daily report, Weekly report, Monthly report tabs for any date range.
   Weeks restart each month: 1-7, 8-14, 15-21, 22-28, 29-end.
 - Each report: all metrics list, or one metric as operators x periods grid.

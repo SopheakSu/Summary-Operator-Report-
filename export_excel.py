@@ -84,6 +84,63 @@ def _write_blocks(ws_name, rep, overall, writer, fmt, title, note):
     ws.freeze_panes(3, 1)
 
 
+def _grade_block(wb, ws, top, gt, s, factor, title, F):
+    """One grade table laid out like the Response team sheet. Returns the next free row."""
+    thr = s["threshold"]
+    ws.merge_range(top, 0, top, 11, title, F["gtitle"])
+    h1, h2 = top + 1, top + 2
+    ws.merge_range(h1, 0, h2, 0, "No", F["gh_red"])
+    ws.merge_range(h1, 1, h2, 1, "Name", F["gh_red"])
+    ws.merge_range(h1, 2, h1, 3, "Daily Operation\nSignal alerts handled", F["gh_y"])
+    ws.merge_range(h1, 4, h1, 5, "Daily Operation\nSend during signal alert", F["gh_y"])
+    ws.merge_range(h1, 6, h1, 9, f"Daily Operation\nSend <= {thr} min VS Send > {thr} min", F["gh_o"])
+    ws.merge_range(h1, 10, h1, 11, "FINAL", F["gh_y"])
+    subs = [("Alerts handled", "y"), ("Grade", "y"), ("Send RT/GPA/RSJS/Solid", "y"), ("Grade", "y"),
+            (f"Send <= {thr} min", "o"), (f"Send > {thr} min", "o"), ("On-time %", "o"), ("Grade", "o"),
+            ("Points (avg)", "y"), ("Grade", "y")]
+    for j, (t, c) in enumerate(subs, start=2):
+        ws.write(h2, j, t, F["gs_" + c])
+    ws.set_row(h1, 32)
+    ws.set_row(h2, 44)
+    r = h2 + 1
+    if gt is None or gt.empty:
+        ws.write(r, 1, "No data", F["cell"])
+        return r + 2
+    keys = ["Signal alerts handled", "Alert grade", "Send during signal alert", "Send grade",
+            f"Send <= {thr} min", f"Send > {thr} min", "On-time %", "Speed grade", "Points (avg)", "FINAL GRADE"]
+    for _, row in gt.iterrows():
+        ws.write(r, 0, int(row["No"]), F["cell"])
+        ws.write(r, 1, row["Operator"], F["cell"])
+        for j, k in enumerate(keys, start=2):
+            col = "o" if 6 <= j <= 9 else "y"
+            v = row[k]
+            if "grade" in k.lower() or k == "FINAL GRADE":
+                ws.write(r, j, v, F[("bad_" if v in ("C", "D") else "g_") + col])
+            elif k == "On-time %":
+                if v == "" or v is None:
+                    ws.write(r, j, "", F["n_" + col])
+                else:
+                    ws.write_number(r, j, float(v) / 100, F["p_" + col])
+            elif k == "Points (avg)":
+                ws.write_number(r, j, float(v), F["d_" + col])
+            else:
+                ws.write_number(r, j, float(v), F["n_" + col])
+        r += 1
+    return r + 1
+
+
+def _grade_legend(ws, top, s, factor, F):
+    """Breakdown ranges, staggered under each block like the Response team sheet."""
+    cols = [2, 4, 6, 9]
+    r = top
+    for (title, lines), c in zip(engine.grade_ranges_text(s, factor), cols):
+        ws.write(r, c, title, F["lg_h"])
+        for i, l in enumerate(lines, start=1):
+            ws.write(r + i, c, "   " + l, F["lg"])
+        r += len(lines) + 2
+    return r
+
+
 def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""):
     """period = data with settings applied, filtered by date (all operators)."""
     thr = s["threshold"]
@@ -132,6 +189,73 @@ def export(path, period, date_from, date_to, operator, s, sheet_name, profile=""
         fullt.index.name = "Operator"
         _write("Summary", fullt, writer, fmt, "Summary by operator",
                note=engine.settings_text(s))
+
+        # ---------- Grade (simple A-D, like the Response team sheet)
+        F = {
+            "gtitle": wb.add_format({"bold": True, "font_size": 13, "font_color": "#1F3864"}),
+            "gh_red": wb.add_format({"bold": True, "font_color": "#C00000", "align": "center", "valign": "vcenter",
+                                     "border": 1, "text_wrap": True}),
+            "gh_y": wb.add_format({"bold": True, "font_color": "#C00000", "bg_color": "#FFFF00", "border": 1,
+                                   "text_wrap": True, "valign": "vcenter"}),
+            "gh_o": wb.add_format({"bold": True, "font_color": "#C00000", "bg_color": "#FFC000", "border": 1,
+                                   "text_wrap": True, "valign": "vcenter"}),
+            "gs_y": wb.add_format({"bold": True, "font_color": "#C00000", "bg_color": "#FFFF00", "border": 1,
+                                   "align": "center", "valign": "vcenter", "text_wrap": True}),
+            "gs_o": wb.add_format({"bold": True, "font_color": "#C00000", "bg_color": "#FFC000", "border": 1,
+                                   "align": "center", "valign": "vcenter", "text_wrap": True}),
+            "cell": wb.add_format({"border": 1}),
+            "lg_h": wb.add_format({"bold": True, "font_name": "Times New Roman", "font_size": 12}),
+            "lg": wb.add_format({"font_name": "Times New Roman", "font_size": 11}),
+        }
+        for c, bg in (("y", "#FFFF00"), ("o", "#FFC000")):
+            F["n_" + c] = wb.add_format({"bg_color": bg, "border": 1, "num_format": "#,##0"})
+            F["p_" + c] = wb.add_format({"bg_color": bg, "border": 1, "num_format": "0.0%"})
+            F["d_" + c] = wb.add_format({"bg_color": bg, "border": 1, "num_format": "0.00"})
+            F["g_" + c] = wb.add_format({"bg_color": bg, "border": 1, "bold": True, "align": "center"})
+            F["bad_" + c] = wb.add_format({"bg_color": bg, "border": 1, "bold": True, "align": "center",
+                                           "font_color": "#C00000"})
+        factor = engine.month_factor(date_from, date_to)
+        gt = engine.grade_table(full_all, s, factor)
+        if operator != "All" and not gt.empty:
+            gt = gt[gt["Operator"] == operator]
+        ws = wb.add_worksheet("Grade")
+        writer.sheets["Grade"] = ws
+        ws.set_column(0, 0, 5)
+        ws.set_column(1, 1, 18)
+        ws.set_column(2, 11, 12)
+        nxt = _grade_block(wb, ws, 0, gt, s, factor,
+                           f"Operator grade  {date_from} to {date_to}  ({factor:g} month{'s' if factor != 1 else ''})", F)
+        _grade_legend(ws, nxt + 1, s, factor, F)
+        ws.freeze_panes(3, 2)
+        for w_ in (ws,):
+            w_.set_landscape()
+            w_.fit_to_pages(1, 0)
+
+        # one grade table per month of the range
+        wm = wb.add_worksheet("Grade by month")
+        writer.sheets["Grade by month"] = wm
+        wm.set_column(0, 0, 5)
+        wm.set_column(1, 1, 18)
+        wm.set_column(2, 11, 12)
+        r = 0
+        a0, b0 = pd.Timestamp(date_from), pd.Timestamp(date_to)
+        cur = a0
+        while cur <= b0:
+            end = min(b0, cur + pd.offsets.MonthEnd(0))
+            sub = period[(period["Date"] >= cur) & (period["Date"] <= end)]
+            mf = engine.month_factor(cur, end)
+            gm = engine.grade_table(engine.summary_full(sub, s), s, mf) if not sub.empty else None
+            if gm is not None and operator != "All" and not gm.empty:
+                gm = gm[gm["Operator"] == operator]
+            c = engine.grade_cuts(s, mf)
+            r = _grade_block(wb, wm, r, gm, s, mf,
+                             f"{cur:%B %Y}  ({cur:%d %b} - {end:%d %b}, {mf:g} month)   "
+                             f"A from: alerts {c['alerts'][0]}, sends {c['sends'][0]}, on-time {c['ontime'][0]}%", F) + 1
+            cur = end + pd.Timedelta(days=1)
+        _grade_legend(wm, r, s, 1.0, F)
+        wm.set_landscape()
+        wm.fit_to_pages(1, 0)
+
         # ---------- daily / weekly / monthly reports
         overall = fullt.rename(index={fullt.index[-1]: "TOTAL"}) if operator == "All" else fullt
         note = engine.settings_text(s)

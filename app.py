@@ -87,7 +87,8 @@ class Table(ttk.Frame):
             if c == cols[0] or d[c].dtype == object or str(d[c].dtype).startswith("str"):
                 longest = d[c].head(2000).astype(str).str.len().max() if len(d) else 10
                 w = max(w, min(440, int(longest) * 8 + 20), 110 if c != cols[0] else 130)
-            self.tree.column(c, width=w, anchor="w" if c == cols[0] else "e", stretch=False)
+            is_text = c == cols[0] or d[c].dtype == object or str(d[c].dtype).startswith("str")
+            self.tree.column(c, width=w, anchor="w" if is_text else "e", stretch=False)
         self._fill(d.head(max_rows))
 
     def _fill(self, d):
@@ -119,6 +120,39 @@ class Table(ttk.Frame):
 
 
 BOSS = "Boss default"
+
+
+class GradeTab(ttk.Frame):
+    """Simple A-D grade table + breakdown ranges, like the Response team sheet."""
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.head = ttk.Label(self, foreground="#1F3864", font=("Segoe UI", 10, "bold"))
+        self.head.pack(fill="x", padx=6, pady=(4, 2))
+        pw = ttk.PanedWindow(self, orient="vertical")
+        pw.pack(fill="both", expand=True)
+        self.table = Table(pw)
+        self.table.tree.tag_configure("low", foreground="#C00000")
+        pw.add(self.table, weight=3)
+        self.legend = tk.Text(pw, height=9, wrap="word", font=("Segoe UI", 9), bg="#FBFBFB", relief="flat")
+        self.legend.tag_configure("h", font=("Segoe UI", 9, "bold"))
+        pw.add(self.legend, weight=1)
+
+    def set_data(self, table, ranges, head):
+        self.head.config(text=head)
+        self.table.show(table, index=False)
+        # C / D grades in red, like the Response team sheet
+        for iid in self.table.tree.get_children():
+            vals = self.table.tree.item(iid, "values")
+            if vals and str(vals[-1]) in ("C", "D"):
+                self.table.tree.item(iid, tags=("low",))
+        self.legend.configure(state="normal")
+        self.legend.delete("1.0", "end")
+        for title, lines in ranges:
+            self.legend.insert("end", title + "\n", "h")
+            for l in lines:
+                self.legend.insert("end", "   " + l + "\n")
+        self.legend.configure(state="disabled")
 
 
 class PeriodTab(ttk.Frame):
@@ -178,7 +212,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(app)
         self.title("Evaluation settings")
         self.transient(app)
-        self.geometry("800x660")
+        self.geometry("820x680")
         self.on_ok = on_ok
         self.s = engine.fix_settings(json.loads(json.dumps(settings)))
         bot = ttk.Frame(self)
@@ -286,6 +320,39 @@ class SettingsDialog(tk.Toplevel):
         txt.configure(state="disabled")
         t4.columnconfigure(2, weight=1)
 
+        # ---------- tab 5: grade ranges
+        t5 = ttk.Frame(nb, padding=10)
+        nb.add(t5, text="Grade ranges")
+        g = self.s["grading"]
+        ttk.Label(t5, text="Grade starts at (value equal or more):", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=0, sticky="w", pady=(0, 6))
+        for j, h in enumerate(["A from", "B from", "C from"]):
+            ttk.Label(t5, text=h).grid(row=0, column=j + 1, padx=6)
+        ttk.Label(t5, text="D: below").grid(row=0, column=4, padx=6, sticky="w")
+        self.g_vars = {}
+        for i, (key, label) in enumerate([("alerts", "Signal alerts handled (per month)"),
+                                          ("sends", "Send during signal alert (per month)"),
+                                          ("ontime", "On-time send % (send <= delay limit)")], start=1):
+            ttk.Label(t5, text=label).grid(row=i, column=0, sticky="w", pady=3)
+            self.g_vars[key] = []
+            for j in range(3):
+                v = tk.IntVar(value=g[key][j])
+                self.g_vars[key].append(v)
+                ttk.Spinbox(t5, from_=0, to=100000, textvariable=v, width=7).grid(row=i, column=j + 1, padx=6)
+        ttk.Label(t5, text="No speed grade ('-') if sends with despatch time are fewer than").grid(
+            row=5, column=0, sticky="w", pady=(12, 3))
+        self.g_min = tk.IntVar(value=g.get("min_sends", 10))
+        ttk.Spinbox(t5, from_=0, to=1000, textvariable=self.g_min, width=7).grid(row=5, column=1, padx=6, pady=(12, 3))
+        self.g_pm = tk.BooleanVar(value=g.get("per_month", True))
+        ttk.Checkbutton(t5, variable=self.g_pm, text=(
+            "Ranges are per month: multiply count ranges by the months selected (2 months = x2, half month = x0.5)")
+                        ).grid(row=6, column=0, columnspan=5, sticky="w", pady=4)
+        ttk.Label(t5, foreground="#595959", justify="left", text=(
+            "Final grade: A = 4, B = 3, C = 2, D = 1 points, average of the 3 grades.\n"
+            "A = 3.5 or more, B = 2.5 or more, C = 1.5 or more, D = below 1.5.\n"
+            "Boss default: alerts 300 / 200 / 100, sends 100 / 60 / 30, on-time 95 / 90 / 80 %, min 10 sends.")
+                  ).grid(row=7, column=0, columnspan=5, sticky="w", pady=(10, 0))
+
         ttk.Button(bot, text="Reset to Boss default", command=self.reset).pack(side="left")
         ttk.Button(bot, text="Cancel", command=self.destroy).pack(side="right")
         ttk.Button(bot, text="OK - use these settings", style="Big.TButton", command=self.ok).pack(side="right", padx=6)
@@ -304,6 +371,11 @@ class SettingsDialog(tk.Toplevel):
         for k, v in self.w_vars.items():
             v.set(d["weights"].get(k, 0))
         self.call_var.set(d["require_call"])
+        for k, vs in self.g_vars.items():
+            for v, x in zip(vs, d["grading"][k]):
+                v.set(x)
+        self.g_min.set(d["grading"]["min_sends"])
+        self.g_pm.set(d["grading"]["per_month"])
         self.nt_var.set(d["notime_rule"])
         self.thr_var.set(d["threshold"])
 
@@ -319,8 +391,14 @@ class SettingsDialog(tk.Toplevel):
         try:
             s["threshold"] = max(0, int(self.thr_var.get()))
             s["weights"] = {k: max(0, int(v.get())) for k, v in self.w_vars.items()}
+            s["grading"] = {k: [max(0, int(v.get())) for v in vs] for k, vs in self.g_vars.items()}
+            s["grading"]["min_sends"] = max(0, int(self.g_min.get()))
+            s["grading"]["per_month"] = bool(self.g_pm.get())
         except Exception:
             messagebox.showwarning("Settings", "Please type whole numbers.", parent=self)
+            return
+        if any(not (v[0] >= v[1] >= v[2]) for k, v in s["grading"].items() if isinstance(v, list)):
+            messagebox.showwarning("Settings", "Grade ranges: A from >= B from >= C from.", parent=self)
             return
         if not s["signals"] or not s["teams"] or not s["send_cats"]:
             messagebox.showwarning("Settings", "Choose at least one signal, one team and one send category.", parent=self)
@@ -525,13 +603,15 @@ class App(tk.Tk):
         self.nb.pack(fill="both", expand=True, padx=8, pady=(4, 8))
         self.tabs = {}
         self.ptabs = {}
-        for name in ["Summary", "Daily report", "Weekly report", "Monthly report", "Score", "Signal types",
+        for name in ["Summary", "Grade", "Daily report", "Weekly report", "Monthly report", "Score", "Signal types",
                      "Send RT by category", "Send RT by team", "Signal-alert send by team", "Send delay",
                      "Delayed send list", "Problem solving", "Busy hours", "Records", "No-time sends check"]:
             if name.endswith(" report"):
                 lvl = name.split()[0].lower()
                 t = PeriodTab(self.nb, lvl, self._fill_period)
                 self.ptabs[lvl] = t
+            elif name == "Grade":
+                t = GradeTab(self.nb)
             else:
                 t = Table(self.nb)
             self.nb.add(t, text=name)
@@ -739,6 +819,13 @@ class App(tk.Tk):
             k["Delayed sends"].config(text=f"{int((dsum > thr).sum()):,}  (> {thr} min)")
             k["Overall score"].config(text=f"{full['OVERALL SCORE'].iloc[0]:.1f}  (#{full['Rank'].iloc[0]})"
                                       if op != "All" else f"avg {full['OVERALL SCORE'].mean():.1f}")
+        factor = engine.month_factor(a, b)
+        gt = engine.grade_table(full_all, s, factor)
+        if op != "All" and not gt.empty:
+            gt = gt[gt["Operator"] == op]
+        self.tabs["Grade"].set_data(gt, engine.grade_ranges_text(s, factor),
+                                    f"Operator grade  {a} to {b}  ({factor:g} month{'s' if factor != 1 else ''})  -  "
+                                    f"Signals: {', '.join(s['signals'])}  |  Delay limit {thr} min")
         self.full, self.full_all = full, full_all
         self.period, self.cur_op = period, op
         self._swap = sw
@@ -954,6 +1041,14 @@ DELAYED SEND RT  ('Time (Delayed send RT)' column is empty, so the program calcu
   Option 2: Total delay (sum of minutes) and Average delay
   Sends with despatch time = signal-alert sends that have both times (only these can be measured)
   Delays more than 4 hours are treated as typing mistakes and not counted.
+
+GRADE TAB (simple A-D, like the Response team sheet)
+  Signal alerts handled: A 300+, B 200-299, C 100-199, D below 100 (per month)
+  Send during signal alert: A 100+, B 60-99, C 30-59, D below 30 (per month)
+  Send <= delay limit vs > delay limit: on-time % A 95+, B 90-94, C 80-89, D below 80
+  '-' = fewer than 10 sends with despatch time. Final: A=4 B=3 C=2 D=1, average:
+  A 3.5+, B 2.5+, C 1.5+, D below 1.5. Count ranges x months selected (Oct-Nov = x2).
+  Change the ranges in Settings > Grade ranges.
 
 DAILY / WEEKLY / MONTHLY REPORT TABS
   Every metric for each day, week or month, for each operator + a TOTAL row for the team.

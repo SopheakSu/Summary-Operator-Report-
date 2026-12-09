@@ -5,6 +5,7 @@ and calculates evaluation numbers for each Operator.
 Works with .xlsb, .xlsx, .xlsm files.
 """
 import re
+import json
 import datetime as dt
 import numpy as np
 import pandas as pd
@@ -430,6 +431,8 @@ def fix_settings(s):
             s[k] = v
     for k, v in d["weights"].items():
         s["weights"].setdefault(k, v)
+    for k, v in d.get("grading", {}).items():
+        s["grading"].setdefault(k, v)
     return s
 
 
@@ -511,7 +514,8 @@ def summary_full(d, s):
     for cat, name in [("Signal alert", "Send with signal alert"), ("Patrol", "Send with patrol"),
                       ("Other reason", "Send other reason")]:
         out[name] = cnt(ct[ct["SendCat"] == cat], "Sends")
-    out["Send rate on alerts %"] = (cnt(sa) / out["Alerts handled"].replace(0, np.nan) * 100).round(1)
+    out["SA send records"] = cnt(sa)
+    out["Send rate on alerts %"] = (out["SA send records"] / out["Alerts handled"].replace(0, np.nan) * 100).round(1)
     out["2nd send (same case)"] = cnt(d, "SecondSend")
     for t in s["teams"]:
         out[f"SA send: {t}"] = cnt(sa[sa["Team"] == t], "Sends")
@@ -764,7 +768,7 @@ def total_full(full, label="TOTAL", days=None):
     rec = full.get("Alerts received (selected signals)")
     if rec is not None:
         t["Customer called %"] = div((rec * full["Customer called %"] / 100).sum(), rec.sum())
-    t["Send rate on alerts %"] = div(full["Send with signal alert"].sum(), full["Alerts handled"].sum())
+    t["Send rate on alerts %"] = div(full["SA send records"].sum(), full["Alerts handled"].sum())
     n = full["Sends with despatch time"].sum()
     t["Average delay (min)"] = round(full["Total delay (min)"].sum() / n, 2) if n else 0.0
     t["Max delay (min)"] = full["Max delay (min)"].max()
@@ -867,3 +871,91 @@ def period_pivot(report, metric, overall=None):
         p["WHOLE RANGE"] = overall.reindex(p.index)
     p.index.name = "Operator"
     return p
+
+
+# --------------------------------------------------------------------------- simple A-D grade
+GRADE_DEFAULT = {
+    "alerts": [300, 200, 100],     # A from, B from, C from  (per month)
+    "sends": [100, 60, 30],
+    "ontime": [95, 90, 80],        # %
+    "min_sends": 10,               # fewer sends with time -> no speed grade ("-")
+    "per_month": True,             # scale count ranges by the number of months selected
+}
+BOSS_DEFAULT["grading"] = json.loads(json.dumps(GRADE_DEFAULT))
+POINTS = {"A": 4, "B": 3, "C": 2, "D": 1}
+
+
+def month_factor(date_from, date_to):
+    """How many months the range covers: each month counts selected days / days in that month.
+    Oct 1 - Nov 30 = 2.0 ; Nov 1 - Nov 15 = 0.5"""
+    a, b = pd.Timestamp(date_from), pd.Timestamp(date_to)
+    if b < a:
+        a, b = b, a
+    f, cur = 0.0, a
+    while cur <= b:
+        end = min(b, cur + pd.offsets.MonthEnd(0))
+        f += ((end - cur).days + 1) / cur.days_in_month
+        cur = end + pd.Timedelta(days=1)
+    return round(f, 3)
+
+
+def _letter(v, cuts):
+    return "A" if v >= cuts[0] else "B" if v >= cuts[1] else "C" if v >= cuts[2] else "D"
+
+
+def grade_cuts(s, factor):
+    g = s.get("grading") or GRADE_DEFAULT
+    f = factor if g.get("per_month", True) else 1
+    return {"alerts": [round(x * f) for x in g["alerts"]],
+            "sends": [round(x * f) for x in g["sends"]],
+            "ontime": list(g["ontime"]), "min_sends": g.get("min_sends", 10)}
+
+
+def grade_table(full, s, factor):
+    """Simple grade per operator, like the Response team sheet. full = summary_full()."""
+    if full is None or full.empty:
+        return pd.DataFrame()
+    c = grade_cuts(s, factor)
+    thr = s["threshold"]
+    rows = []
+    for op, r in full.drop(index="(blank)", errors="ignore").sort_index().iterrows():
+        alerts, sends = int(r["Alerts handled"]), int(r["Send with signal alert"])
+        timed, late = int(r["Sends with despatch time"]), int(r["Delayed sends"])
+        g1, g2 = _letter(alerts, c["alerts"]), _letter(sends, c["sends"])
+        pct = round((timed - late) / timed * 100, 1) if timed else None
+        g3 = _letter(pct, c["ontime"]) if timed >= c["min_sends"] else "-"
+        pts = [POINTS[g] for g in (g1, g2, g3) if g in POINTS]
+        avg = round(sum(pts) / len(pts), 2)
+        final = "A" if avg >= 3.5 else "B" if avg >= 2.5 else "C" if avg >= 1.5 else "D"
+        rows.append({"Operator": op, "Signal alerts handled": alerts, "Alert grade": g1,
+                     "Send during signal alert": sends, "Send grade": g2,
+                     f"Send <= {thr} min": timed - late, f"Send > {thr} min": late,
+                     "On-time %": pct if pct is not None else "", "Speed grade": g3,
+                     "Points (avg)": avg, "FINAL GRADE": final})
+    t = pd.DataFrame(rows)
+    t.insert(0, "No", range(1, len(t) + 1))
+    return t
+
+
+def grade_ranges_text(s, factor):
+    c = grade_cuts(s, factor)
+    thr = s["threshold"]
+    g = s.get("grading") or GRADE_DEFAULT
+    scale = (f"Count ranges are per month x {factor:g} months selected." if g.get("per_month", True)
+             else "Count ranges are fixed (not scaled by months).")
+    a, sn, o = c["alerts"], c["sends"], c["ontime"]
+    return [
+        ("Grading Breakdown Range (Signal alerts handled)", [
+            f"Grade A (Top performers): {a[0]:,}+ alerts", f"Grade B (Above average): {a[1]:,} - {a[0]-1:,} alerts",
+            f"Grade C (Average): {a[2]:,} - {a[1]-1:,} alerts", f"Grade D (Needs improvement): below {a[2]:,} alerts"]),
+        ("Grading Breakdown Range (Send during signal alert)", [
+            f"Grade A (Top performers): {sn[0]:,}+ sends", f"Grade B (Above average): {sn[1]:,} - {sn[0]-1:,} sends",
+            f"Grade C (Average): {sn[2]:,} - {sn[1]-1:,} sends", f"Grade D (Needs improvement): below {sn[2]:,} sends"]),
+        (f"Grading Breakdown Range (Send <= {thr} min VS Send > {thr} min)", [
+            f"Grade A: {o[0]}%+ sent within {thr} min", f"Grade B: {o[1]} - {o[0]}% (below {o[0]}%)",
+            f"Grade C: {o[2]} - {o[1]}% (below {o[1]}%)", f"Grade D: below {o[2]}%",
+            f"'-' = fewer than {c['min_sends']} sends with despatch time (too few to grade)"]),
+        ("Final grade", [
+            "Points: A = 4, B = 3, C = 2, D = 1. Average of the grades ('-' not counted).",
+            "A = 3.5 or more, B = 2.5 - 3.49, C = 1.5 - 2.49, D = below 1.5", scale]),
+    ]
